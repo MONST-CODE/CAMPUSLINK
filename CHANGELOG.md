@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.7.0 — Multi-path, Track 2 started: real independent uplinks only
+
+- New **Multi-path** page. CAMPUSLINK enumerates every *real* independent uplink — a distinct
+  physical adapter with its own usable IPv4 address and gateway (Wi-Fi, Ethernet, a phone shared by
+  USB cable / cellular tether) — collapsing adapters that share a gateway, and measures each with the
+  0.6 Internet check (verdict, latency, loss). It is read-only and changes no connection.
+- **Honest aggregation.** With two or more real uplinks, a pure, unit-tested distributor
+  (`distribute_connections`) spreads new connections across them weighted by health, keeps a
+  metered/cellular link as backup/overflow unless allowed, and drops a dead link so the others take
+  over. The page states plainly that one radio is one path: extra IP addresses claimed on a single
+  network share the same airtime and add no throughput, so multiplying addresses is out of scope.
+  Byte-level splitting of one stream and whole-system transparent aggregation
+  remain Track 3 (MPTCP or a self-hosted gateway).
+- `CampusLink --uplinks` lists and measures the real uplinks and prints the distribution plan.
+- ADR 0004 Track 2 moved from deferred to **started** (application-level, no-privilege). 67 unit
+  tests (was 65): uplink enumeration/classification, distribution weighting, failover, weighted pick.
+
+## 0.6.0 — Join any network, verify Internet, stay connected; redesigned connection page
+
+- **Networks without a Windows profile** (open, WPA2-Personal, WPA3-Personal): enter the password in CAMPUSLINK; it creates the Windows profile (Windows stores the key, CAMPUSLINK keeps no copy and wipes its buffers), connects with assistance, and removes the profile if the network rejects it or nothing was reached. Enterprise (802.1X/eduroam), OWE and legacy WEP/WPA1 stay with Windows settings, with an explanation. Scan results now carry the authentication Windows reports.
+- **CAMPUSLINK's own Internet check**, bound to the Wi-Fi address: gateway echo, one DNS query to the adapter's resolver, four TCP handshakes and one HTTP GET to Windows' own probe address. It reports *Internet verified*, *portal* (with the portal's redirect URL, sanitized), *DNS failed* or *unreachable*, with latency, jitter, gateway and DNS times. Used after every connection (conclusive results no longer wait for Windows' report), every 30 s while watching/keeping, and on demand (*Test Internet*). `CampusLink --internet-check` runs it from the command line (read-only).
+- **Keep me connected** (explicit, session-only): if the link drops, Windows gets 8 s to reconnect, then CAMPUSLINK scans and reconnects to the same network with the full access-point sweep; if Internet fails three checks in a row while associated, it moves to another access point of the network (or rejoins). Backoff 10 s → 5 min. Never another network; stops if the user switches networks; waits on captive portals.
+- **Redesigned connection page**: full-width status panel (state, network, latency/jitter/gateway/DNS/signal/IPv4 tiles, switches), one primary *Connect* action driven by the **strategists' plan** (ranked access points with the reason for each), saturated-network sweep on by default, Windows' own mode and start access point under *Advanced options*, password form for new networks, authentication badges.
+- Unit tests 65 (profile XML and key validation, new-network flow, probe classification, CNAME DNS parsing, keep-connected policy).
+
+## 0.5.0 — Connection-first: memory, strategists and link watch
+
+- Per-environment memory (local, user-clearable): CAMPUSLINK remembers, per network, the access point that worked, whether a sign-in was needed and typical timings, and starts from what worked next time. A "Known network" badge, a sign-in hint and a "forget" control expose it.
+- Candidate selection folds persistent memory, fresh session evidence, signal/band and channel density (AP count) into one explainable order; each attempt shows why its access point was chosen.
+- Optional multi-access-point sweep for crowded public networks (bounded), opt-in per connection.
+- Optional link-quality watch on a separate thread: on a weak link it *proposes* (never forces) a clearly stronger access point of the same network; dismissable with a cooldown. No active probing.
+- ADR 0004 documents this and keeps path aggregation and a self-hosted gateway as deferred, documented tracks. Unit tests 60; catalog 638 keys.
+
+## 0.4.2 — Reliable connection assistant and new workspace
+
+- Slow DHCP no longer causes a disconnection: separate association (25 s) and address (40 s) budgets; the association is kept (*address pending*) unless a usable previous link must be restored.
+- Failures classified from Windows WLAN reason codes (authentication, profile, radio, address, request) with Windows' message; assisted mode tries other access points only after radio/association failures.
+- Internet report polled until Windows concludes (≤ 12 s); captive portals detected (NCSI WEBHIJACK) with an *Open the sign-in page* action.
+- Scans no longer come back empty on busy sites: networks heard in the last two minutes are used when a fresh scan is not confirmed.
+- New *Wi-Fi connection* workspace: networks grouped by name, current connection, explained modes, recommended start access point, engine-driven progress, actionable verdicts. Design system with separate light/dark themes; lab pages grouped.
+- Minimized idle CPU: 99.7 % → 0.6 % of a core. Audit report, ADR 0003, 0.4.2 hardware checklist. Unit tests 56.
+
+## 0.4.1 — Connectivity evidence and path experiments
+
+- Configurable bounded assistance with expiring session history, attempt explanations and separate association/IP/OS Internet evidence.
+- Read-only decoding of the documented Windows Dual-STA interface list and synchronization state.
+- Per-interface scoped endpoint measurement without reconnecting, plus a separate offline scheduler lab for capacity, shared bottleneck and outage scenarios.
+- Avoid redundant idle UI snapshot copies; preserve software/Vulkan rendering and correct the portable quick start.
+
 ## 0.4.0 — Wi-Fi connection assistant
 
 - Home starts with Wi-Fi discovery and gives a choice of two independent connection modes without a lab scope.

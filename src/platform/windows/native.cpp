@@ -9,6 +9,8 @@
 #include <setupapi.h>
 #include <objbase.h>
 #include <netlistmgr.h>
+#include <ocidl.h>
+#include <oleauto.h>
 
 #include "campuslink/network.hpp"
 #include "campuslink/dns.hpp"
@@ -18,8 +20,11 @@
 #include <cstddef>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <thread>
 
 namespace campuslink::net {
@@ -78,6 +83,21 @@ unsigned channel(unsigned mhz) {
     if (mhz == 5935) return 2;
     if (mhz >= 5955 && mhz <= 7115 && (mhz - 5950) % 5 == 0) return (mhz - 5950) / 5;
     return 0;
+}
+// DOT11_AUTH_ALGORITHM / DOT11_CIPHER_ALGORITHM values from windot11.h, by number so older SDK
+// headers without the WPA3/OWE names still build.
+WifiAuth auth_of(const WLAN_AVAILABLE_NETWORK& n) {
+    const auto algo = static_cast<unsigned>(n.dot11DefaultAuthAlgorithm);
+    const auto cipher = static_cast<unsigned>(n.dot11DefaultCipherAlgorithm);
+    switch (algo) {
+    case 1: return cipher == 0 ? WifiAuth::open : WifiAuth::legacy;   // 802.11 open; WEP if a cipher is set
+    case 2: case 3: case 4: case 5: return WifiAuth::legacy;           // shared key, WPA1
+    case 6: case 8: case 11: return WifiAuth::enterprise;              // RSNA (802.1X), WPA3-Enterprise
+    case 7: return WifiAuth::wpa2_personal;                             // RSNA-PSK
+    case 9: return WifiAuth::wpa3_personal;                             // WPA3-SAE
+    case 10: return WifiAuth::owe;                                      // Enhanced Open
+    default: return WifiAuth::unknown;
+    }
 }
 Error fail(std::string op, DWORD code) {
     return {std::move(op), code, code == ERROR_ACCESS_DENIED ? "Access denied: check Windows Wi-Fi/location permissions and policy" : "Native Windows operation failed"};
@@ -228,14 +248,28 @@ Snapshot snapshot(std::stop_token stop, bool details = true) {
             if (const auto mfp = query<BOOL>(wlan.value, info.InterfaceGuid, wlan_intf_opcode_management_frame_protection_capable, status))
                 match->mfp_capable = *mfp != FALSE;
             if (const auto ch = query<ULONG>(wlan.value, info.InterfaceGuid, wlan_intf_opcode_channel_number, status)) match->channel = *ch;
-            // No documented public layout for the returned secondary-STA blob: keep status/size, not a guessed count.
+            // Microsoft documents WLAN_INTERFACE_INFO_LIST for this opcode.
             void* payload{}; DWORD bytes{};
             const auto rc = WlanQueryInterface(wlan.value, &info.InterfaceGuid, wlan_intf_opcode_secondary_sta_interfaces,
                 nullptr, &bytes, &payload, nullptr);
-            if (payload) WlanFreeMemory(payload);
-            match->secondary_sta_reported = rc == ERROR_SUCCESS;
-            match->secondary_sta_bytes = rc == ERROR_SUCCESS ? bytes : 0;
+            const WlanPtr<WLAN_INTERFACE_INFO_LIST> secondary(static_cast<WLAN_INTERFACE_INFO_LIST*>(payload));
+            constexpr auto header = offsetof(WLAN_INTERFACE_INFO_LIST, InterfaceInfo);
             if (rc) match->secondary_sta_query = fail("WlanQueryInterface(secondary STA)", rc);
+            else if (!secondary || bytes < header || secondary->dwNumberOfItems > (bytes - header) / sizeof(WLAN_INTERFACE_INFO) ||
+                     secondary->dwNumberOfItems > 64) {
+                match->secondary_sta_query = fail("WlanQueryInterface(secondary STA)", ERROR_INVALID_DATA);
+            } else {
+                match->secondary_sta_reported = true;
+                match->secondary_sta_bytes = bytes;
+                const auto* entries = reinterpret_cast<const std::byte*>(secondary.get()) + header;
+                for (DWORD j = 0; j < secondary->dwNumberOfItems; ++j) {
+                    WLAN_INTERFACE_INFO entry{};
+                    std::memcpy(&entry, entries + j * sizeof entry, sizeof entry);
+                    match->secondary_sta.push_back({guid_text(entry.InterfaceGuid), static_cast<unsigned>(entry.isState)});
+                }
+            }
+            if (const auto sync = query<BOOL>(wlan.value, info.InterfaceGuid, wlan_intf_opcode_secondary_sta_synchronized_connections, status))
+                match->secondary_synchronized = *sync != FALSE;
         }
         if (info.isState == wlan_interface_state_connected) {
             DWORD status{};
@@ -265,6 +299,32 @@ struct ScanNotice {
             (data->NotificationCode == wlan_notification_acm_scan_complete || data->NotificationCode == wlan_notification_acm_scan_fail)) {
             self.result.store(data->NotificationCode, std::memory_order_release);
         }
+    }
+};
+// Connection outcome reported by the auto-configuration module for one interface and profile.
+// Callbacks run on a WLAN service thread; every field read across threads is atomic.
+struct ConnectNotice {
+    GUID guid{};
+    std::wstring profile;
+    std::atomic<bool> completed{}, disconnected{};
+    std::atomic<DWORD> reason{}, last_attempt_reason{};
+    ConnectNotice(const GUID& g, const wchar_t* p) : guid(g), profile(p) {}
+    static void WINAPI callback(PWLAN_NOTIFICATION_DATA data, PVOID context) {
+        auto& self = *static_cast<ConnectNotice*>(context);
+        if (!data || data->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM || !IsEqualGUID(data->InterfaceGuid, self.guid)) return;
+        const auto code = data->NotificationCode;
+        if (code == wlan_notification_acm_disconnected) { self.disconnected.store(true, std::memory_order_release); return; }
+        if (code != wlan_notification_acm_connection_complete && code != wlan_notification_acm_connection_attempt_fail) return;
+        if (!data->pData || data->dwDataSize < sizeof(WLAN_CONNECTION_NOTIFICATION_DATA)) return;
+        const auto* info = static_cast<const WLAN_CONNECTION_NOTIFICATION_DATA*>(data->pData);
+        if (std::wstring_view(info->strProfileName, wcsnlen(info->strProfileName, WLAN_MAX_NAME_LENGTH)) != self.profile) return;
+        if (code == wlan_notification_acm_connection_attempt_fail) {
+            self.last_attempt_reason.store(info->wlanReasonCode, std::memory_order_release);
+            return;
+        }
+        self.reason.store(info->wlanReasonCode, std::memory_order_release);
+        if (info->wlanReasonCode != WLAN_REASON_CODE_SUCCESS) self.last_attempt_reason.store(info->wlanReasonCode, std::memory_order_release);
+        self.completed.store(true, std::memory_order_release);
     }
 };
 struct Socket { SOCKET value{INVALID_SOCKET}; ~Socket() { if (value != INVALID_SOCKET) closesocket(value); } };
@@ -358,6 +418,49 @@ std::optional<std::pair<double,double>> transfer(const Interface& i, const Scope
     const auto rate = [&](auto duration) { return bytes * 8. / (1e6 * std::max(1e-6, std::chrono::duration<double>(duration).count())); };
     return std::pair{rate(uploaded - start), rate(downloaded - uploaded)};
 }
+// ---- Internet check helpers (bound to one adapter's address, bounded in time) ----
+bool bind_to(SOCKET s, const Interface& i, sockaddr_in source) {
+    const DWORD index = htonl(i.index);
+    u_long nonblocking = 1;
+    return !(i.index && setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&index), sizeof index)) &&
+        !ioctlsocket(s, FIONBIO, &nonblocking) && !bind(s, reinterpret_cast<const sockaddr*>(&source), sizeof source);
+}
+// Connect `holder` to target; returns the handshake time in ms.
+std::optional<double> tcp_open(Socket& holder, const Interface& i, sockaddr_in source, sockaddr_in target, std::chrono::milliseconds budget, std::stop_token stop) {
+    holder.value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (holder.value == INVALID_SOCKET || !bind_to(holder.value, i, source)) return {};
+    const auto begin = Clock::now();
+    if (::connect(holder.value, reinterpret_cast<const sockaddr*>(&target), sizeof target)) {
+        if (WSAGetLastError() != WSAEWOULDBLOCK || !ready(holder.value, true, begin + budget, stop)) return {};
+        int code{}, length = sizeof code;
+        if (getsockopt(holder.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) || code) return {};
+    }
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+}
+std::optional<std::pair<IN_ADDR, double>> probe_resolve(const Interface& i, sockaddr_in source, std::stop_token stop) {
+    sockaddr_in resolver{}; resolver.sin_family = AF_INET; resolver.sin_port = htons(53);
+    if (InetPtonA(AF_INET, i.dns.c_str(), &resolver.sin_addr) != 1) return {};
+    for (unsigned attempt = 0; attempt < 2 && !stop.stop_requested(); ++attempt) {
+        const Socket connection{socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)};
+        const auto s = connection.value;
+        if (s == INVALID_SOCKET || !bind_to(s, i, source) || ::connect(s, reinterpret_cast<const sockaddr*>(&resolver), sizeof resolver)) return {};
+        const auto begin = Clock::now();
+        const auto question = dns_query(probe_host, static_cast<std::uint16_t>(begin.time_since_epoch().count() + attempt));
+        const auto bytes = static_cast<int>(question.size());
+        if (send(s, reinterpret_cast<const char*>(question.data()), bytes, 0) != bytes) continue;
+        if (!ready(s, false, begin + 1500ms, stop)) continue;
+        std::array<std::uint8_t, 512> reply{};
+        const int count = recv(s, reinterpret_cast<char*>(reply.data()), static_cast<int>(reply.size()), 0);
+        if (count <= 0) continue;
+        if (const auto a = dns_first_a(question, std::span(reply.data(), static_cast<std::size_t>(count)))) {
+            IN_ADDR address{};
+            address.S_un.S_addr = htonl((static_cast<u_long>((*a)[0]) << 24) | (static_cast<u_long>((*a)[1]) << 16) |
+                                        (static_cast<u_long>((*a)[2]) << 8) | (*a)[3]);
+            return std::pair{address, std::chrono::duration<double, std::milli>(Clock::now() - begin).count()};
+        }
+    }
+    return {};
+}
 bool settle(std::chrono::milliseconds wait, std::stop_token stop) {
     const auto until = Clock::now() + wait;
     while (!stop.stop_requested() && Clock::now() < until) std::this_thread::sleep_for(20ms);
@@ -371,7 +474,8 @@ public:
         Wlan wlan;
         const auto list = interfaces(wlan, out.errors);
         if (!list) return out;
-        const auto scan_deadline = Clock::now() + 12s;
+        // A full 2.4/5/6 GHz scan in a dense environment regularly exceeds 5 s on Intel AX2xx.
+        const auto scan_deadline = Clock::now() + 15s;
         for (DWORD i = 0; i < list->dwNumberOfItems && !stop.stop_requested(); ++i) {
             if (Clock::now() >= scan_deadline) { out.errors.push_back(fail("Discovery total budget", ERROR_TIMEOUT)); break; }
             const auto& info = list->InterfaceInfo[i];
@@ -380,7 +484,7 @@ public:
             if (registered) { out.errors.push_back(fail("WlanRegisterNotification", registered)); continue; }
             const auto result = WlanScan(wlan.value, &info.InterfaceGuid, nullptr, nullptr, nullptr);
             if (!result) {
-                const auto end = std::min(Clock::now() + 5s, scan_deadline);
+                const auto end = std::min(Clock::now() + 8s, scan_deadline);
                 while (!notice.result.load(std::memory_order_acquire) && Clock::now() < end && !stop.stop_requested()) std::this_thread::sleep_for(40ms);
             }
             const auto unregistered = WlanRegisterNotification(wlan.value, WLAN_NOTIFICATION_SOURCE_NONE, TRUE, nullptr, nullptr, nullptr, nullptr);
@@ -390,10 +494,9 @@ public:
                 break;
             }
             if (stop.stop_requested()) break;
-            if (result) { out.errors.push_back(fail("WlanScan", result)); continue; }
-            if (notice.result.load() != wlan_notification_acm_scan_complete) {
-                out.errors.push_back({"WlanScan", static_cast<unsigned>(notice.result.load() ? ERROR_GEN_FAILURE : ERROR_TIMEOUT), "No successful fresh scan notification"}); continue;
-            }
+            // Without a confirmed fresh scan, still read the list Windows maintains from its own
+            // background scans, keeping only entries heard recently (host timestamp below).
+            if (result || notice.result.load() != wlan_notification_acm_scan_complete) out.cached = true;
             WLAN_AVAILABLE_NETWORK_LIST* raw_profiles{};
             const auto profiles_status = WlanGetAvailableNetworkList(wlan.value, &info.InterfaceGuid, 0, nullptr, &raw_profiles);
             const WlanPtr<WLAN_AVAILABLE_NETWORK_LIST> profiles(raw_profiles);
@@ -403,8 +506,14 @@ public:
             const WlanPtr<WLAN_BSS_LIST> entries(raw_bss);
             if (code) { out.errors.push_back(fail("WlanGetNetworkBssList", code)); continue; }
             if (!entries) continue;
+            FILETIME now_file{};
+            GetSystemTimeAsFileTime(&now_file);
+            const auto now_100ns = (static_cast<ULONGLONG>(now_file.dwHighDateTime) << 32) | now_file.dwLowDateTime;
+            constexpr ULONGLONG max_age_100ns = 120ull * 10'000'000ull;
             for (DWORD j = 0; j < entries->dwNumberOfItems && out.bss.size() < 2048 && !stop.stop_requested(); ++j) {
                 const auto& e = entries->wlanBssEntries[j];
+                // ullHostTimestamp: host time (FILETIME) when the beacon/probe response was received.
+                if (e.ullHostTimestamp && e.ullHostTimestamp < now_100ns && now_100ns - e.ullHostTimestamp > max_age_100ns) { ++out.stale_dropped; continue; }
                 Bss b{guid_text(info.InterfaceGuid), label(e.dot11Ssid), mac(e.dot11Bssid),
                     (e.usCapabilityInformation & 0x10) ? "Privacy bit set (suite unverified)" : "No privacy bit", {},
                     static_cast<int>(e.lRssi), static_cast<unsigned>(e.ulChCenterFrequency / 1000), 0};
@@ -412,10 +521,10 @@ public:
                 b.infrastructure = e.dot11BssType == dot11_BSS_type_infrastructure;
                 if (profiles) for (DWORD k = 0; k < profiles->dwNumberOfItems; ++k) {
                     const auto& p = profiles->Network[k];
-                    if (p.dot11BssType == e.dot11BssType && label(p.dot11Ssid) == b.ssid && p.strProfileName[0] &&
-                        (p.bSecurityEnabled != FALSE) == ((e.usCapabilityInformation & 0x10) != 0)) {
-                        b.profile = utf8(p.strProfileName); break;
-                    }
+                    if (p.dot11BssType != e.dot11BssType || label(p.dot11Ssid) != b.ssid ||
+                        (p.bSecurityEnabled != FALSE) != ((e.usCapabilityInformation & 0x10) != 0)) continue;
+                    if (b.auth == WifiAuth::unknown) b.auth = auth_of(p);
+                    if (p.strProfileName[0]) { b.profile = utf8(p.strProfileName); break; }
                 }
                 out.bss.push_back(std::move(b));
             }
@@ -431,6 +540,8 @@ public:
         // Use typed GUID values rather than the compiler extension __uuidof.
         constexpr GUID clsid{0xdcb00c01, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
         constexpr GUID iid{0xdcb00000, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
+        // IID_IPropertyBag (ocidl.idl).
+        constexpr GUID iid_bag{0x55272a00, 0x42cb, 0x11ce, {0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51}};
         void* raw_manager{};
         if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_ALL, iid, &raw_manager)) || !raw_manager) return Reachability::unknown;
         const std::unique_ptr<INetworkListManager, decltype(release)> manager(static_cast<INetworkListManager*>(raw_manager), release);
@@ -447,6 +558,21 @@ public:
             NLM_CONNECTIVITY classification{};
             if (FAILED(connection->GetAdapterId(&id)) || !equal_id(guid_text(id), adapter.id) ||
                 FAILED(connection->GetConnectivity(&classification))) continue;
+            // NCSI marks a captive portal as WEBHIJACK in NA_InternetConnectivityV4/V6 (Windows 10 1709+).
+            // A portal can coexist with a stale INTERNET bit, so check it first.
+            void* raw_bag{};
+            if (SUCCEEDED(connection->QueryInterface(iid_bag, &raw_bag)) && raw_bag) {
+                const std::unique_ptr<IPropertyBag, decltype(release)> bag(static_cast<IPropertyBag*>(raw_bag), release);
+                for (const auto* name : {L"NA_InternetConnectivityV4", L"NA_InternetConnectivityV6"}) {
+                    VARIANT value; VariantInit(&value);
+                    if (SUCCEEDED(bag->Read(name, &value, nullptr)) && (value.vt == VT_UI4 || value.vt == VT_I4) &&
+                        (static_cast<unsigned long>(value.vt == VT_UI4 ? value.ulVal : static_cast<unsigned long>(value.lVal)) & NLM_INTERNET_CONNECTIVITY_WEBHIJACK)) {
+                        VariantClear(&value);
+                        return Reachability::portal;
+                    }
+                    VariantClear(&value);
+                }
+            }
             if (classification & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) return Reachability::internet;
             if (classification != NLM_CONNECTIVITY_DISCONNECTED) evidence = Reachability::local_only;
         }
@@ -454,8 +580,135 @@ public:
     }
     std::optional<Error> connect(const Bss& b, std::stop_token stop) override { return join(b, true, stop); }
     std::optional<Error> connect_profile(const Bss& b, std::stop_token stop) override { return join(b, false, stop); }
+    std::optional<Error> add_profile(const std::string& interface_id, const std::string& xml) override {
+        return with_interface(interface_id, "WlanSetProfile", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, xml.data(), static_cast<int>(xml.size()), nullptr, 0);
+            if (count <= 0) return fail("Profile XML", ERROR_INVALID_DATA);
+            std::wstring wide(static_cast<std::size_t>(count), L'\0');
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, xml.data(), static_cast<int>(xml.size()), wide.data(), count);
+            DWORD reason{};
+            const auto code = WlanSetProfile(h, &g, 0, wide.c_str(), nullptr, FALSE, nullptr, &reason);
+            // The wide copy holds the key: overwrite it before it is released.
+            for (auto& c : wide) { volatile wchar_t* p = &c; *p = 0; }
+            if (code == ERROR_SUCCESS) return std::nullopt;
+            auto e = fail("WlanSetProfile", code);
+            if (code == ERROR_ALREADY_EXISTS) e.detail = "Windows already has a profile with this name";
+            if (reason) { wchar_t text[512]{}; if (WlanReasonCodeToString(reason, 512, text, nullptr) == ERROR_SUCCESS) e.os_message = utf8(text); e.wlan_reason = reason; }
+            return e;
+        });
+    }
+    std::optional<Error> remove_profile(const std::string& interface_id, const std::string& profile) override {
+        return with_interface(interface_id, "WlanDeleteProfile", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            wchar_t name[WLAN_MAX_NAME_LENGTH]{};
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, profile.c_str(), -1, name, WLAN_MAX_NAME_LENGTH)) return fail("Profile UTF-8", ERROR_INVALID_DATA);
+            const auto code = WlanDeleteProfile(h, &g, name, nullptr);
+            return code == ERROR_SUCCESS ? std::nullopt : std::optional<Error>(fail("WlanDeleteProfile", code));
+        });
+    }
+    std::optional<Error> disconnect(const std::string& interface_id) override {
+        return with_interface(interface_id, "WlanDisconnect", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            const auto code = WlanDisconnect(h, &g, nullptr);
+            if (code != ERROR_SUCCESS) return fail("WlanDisconnect", code);
+            for (unsigned n = 0; n < 30; ++n) { // wait up to 3 s for Windows to report the adapter idle
+                const auto state = snapshot({}, false);
+                for (const auto& item : state.interfaces) if (equal_id(item.id, interface_id) && !item.associated) return std::nullopt;
+                std::this_thread::sleep_for(100ms);
+            }
+            return Error{"WlanDisconnect", ERROR_TIMEOUT, "Windows did not confirm the disconnection"};
+        });
+    }
+    InternetCheck check_internet(const Interface& i, std::stop_token stop) override {
+        InternetCheck out;
+        out.at = Clock::now();
+        sockaddr_in source{}; source.sin_family = AF_INET;
+        if (!i.index || !usable_ipv4(i.address) || InetPtonA(AF_INET, i.address.c_str(), &source.sin_addr) != 1) {
+            out.verdict = InternetVerdict::no_address; return out;
+        }
+        const Winsock wsa;
+        if (wsa.code) return out;
+        // 1. Gateway: three small echoes (a gateway may legitimately ignore ICMP).
+        const Icmp ping;
+        IN_ADDR gateway{};
+        if (InetPtonA(AF_INET, i.gateway.c_str(), &gateway) == 1) {
+            std::vector<double> samples;
+            for (unsigned n = 0; n < 3 && !stop.stop_requested(); ++n) if (const auto r = echo(ping, source.sin_addr, gateway, 600)) samples.push_back(*r);
+            out.gateway_ms = median_of(samples);
+        }
+        if (stop.stop_requested()) { out.verdict = InternetVerdict::not_run; return out; }
+        // 2. DNS through the adapter's own resolver.
+        const auto resolved = probe_resolve(i, source, stop);
+        if (!resolved) { out.verdict = stop.stop_requested() ? InternetVerdict::not_run : InternetVerdict::dns_failed; return out; }
+        out.dns_ms = resolved->second;
+        sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(80); target.sin_addr = resolved->first;
+        // 3. TCP handshakes: latency and loss of the path to the Internet, not just the gateway.
+        std::vector<double> rtts;
+        Socket http;
+        for (unsigned n = 0; n < 4 && !stop.stop_requested(); ++n) {
+            ++out.rtt_attempts;
+            Socket trial;
+            if (const auto ms = tcp_open(trial, i, source, target, 2500ms, stop)) {
+                rtts.push_back(*ms);
+                if (http.value == INVALID_SOCKET) { http.value = trial.value; trial.value = INVALID_SOCKET; }
+            }
+        }
+        out.rtt_replies = static_cast<unsigned>(rtts.size());
+        out.rtt_ms = median_of(rtts);
+        out.jitter_ms = jitter_of(rtts);
+        if (http.value == INVALID_SOCKET) { out.verdict = stop.stop_requested() ? InternetVerdict::not_run : InternetVerdict::unreachable; return out; }
+        // 4. One HTTP GET to Windows' own probe: the exact body proves Internet; a redirect is a portal.
+        const auto request = "GET " + std::string(probe_path) + " HTTP/1.1\r\nHost: " + std::string(probe_host) +
+            "\r\nUser-Agent: CampusLink\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+        const auto deadline = Clock::now() + 4s;
+        std::string_view pending = request;
+        while (!pending.empty() && ready(http.value, true, deadline, stop)) {
+            const auto n = send(http.value, pending.data(), static_cast<int>(pending.size()), 0);
+            if (n <= 0) break;
+            pending.remove_prefix(static_cast<std::size_t>(n));
+        }
+        std::string response;
+        while (pending.empty() && response.size() < 8192 && ready(http.value, false, deadline, stop)) {
+            char buffer[2048];
+            const auto n = recv(http.value, buffer, sizeof buffer, 0);
+            if (n <= 0) break;
+            response.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (stop.stop_requested()) { out.verdict = InternetVerdict::not_run; return out; }
+        auto verdict = classify_probe_response(response);
+        out.verdict = verdict.verdict;
+        out.portal_url = std::move(verdict.portal_url);
+        return out;
+    }
 private:
-    std::optional<Error> join(const Bss& b, bool exact, std::stop_token stop) {
+    template<class F> std::optional<Error> with_interface(const std::string& interface_id, const char* operation, F&& f) {
+        Wlan wlan;
+        std::vector<Error> errors;
+        const auto list = interfaces(wlan, errors);
+        if (!list) return errors.empty() ? fail(operation, ERROR_NOT_FOUND) : errors.front();
+        for (DWORD i = 0; i < list->dwNumberOfItems; ++i)
+            if (equal_id(guid_text(list->InterfaceInfo[i].InterfaceGuid), interface_id)) return f(wlan.value, list->InterfaceInfo[i].InterfaceGuid);
+        return fail(operation, ERROR_NOT_FOUND);
+    }
+    std::optional<Error> request_wifi(const Bss& b, WifiMode mode, std::stop_token stop, WifiTiming& timing,
+                                      const WifiBudget& budget, const WifiProgressSink& progress) override {
+        return join(b, mode == WifiMode::assisted, stop, &timing, budget, progress);
+    }
+    static Error reported(DWORD reason, std::string detail, WifiFailure fallback) {
+        Error e{"WlanConnect", reason, std::move(detail), false, fallback, reason, {}};
+        if (reason) {
+            const auto mapped = classify_wlan_reason(reason);
+            if (mapped != WifiFailure::unspecified) e.wifi_failure = mapped;
+            wchar_t text[512]{};
+            if (WlanReasonCodeToString(reason, 512, text, nullptr) == ERROR_SUCCESS) e.os_message = utf8(text);
+        }
+        return e;
+    }
+    // Phase A waits for Windows to report the outcome of this association (notification or
+    // observed state); phase B waits for a stable usable IPv4 address and gateway. Only phase A
+    // is ever cancelled at adapter level: once associated, the address is Windows' business.
+    std::optional<Error> join(const Bss& b, bool exact, std::stop_token stop, WifiTiming* timing = nullptr,
+                              const WifiBudget& budget = {}, const WifiProgressSink& progress = {}) {
+        const auto start = Clock::now();
+        const auto elapsed = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start); };
         if (stop.stop_requested()) return Error{"WlanConnect", ERROR_CANCELLED, "Cancelled before connection"};
         Wlan wlan;
         std::vector<Error> errors;
@@ -476,47 +729,115 @@ private:
                 if (parsed.ec != std::errc{} || parsed.ptr != start + 2 || (k < 5 && start[2] != ':')) return fail("BSSID selection", ERROR_INVALID_DATA);
                 desired.BSSIDs[0][k] = static_cast<UCHAR>(value);
             }
-            WLAN_CONNECTION_PARAMETERS params{wlan_connection_mode_profile, profile, nullptr, exact ? &desired : nullptr, dot11_BSS_type_infrastructure, 0};
-            const auto code = WlanConnect(wlan.value, &info.InterfaceGuid, &params, nullptr);
-            if (code) return fail("WlanConnect", code);
-            const auto end = Clock::now() + 15s;
-            std::string last_ip, last_gateway;
-            bool saw_association{};
-            while (Clock::now() < end && !stop.stop_requested()) {
-                const auto current = snapshot(stop, false);
-                const auto match = std::find_if(current.interfaces.begin(), current.interfaces.end(), [&](const auto& item) {
-                    return equal_id(item.id, b.interface_id) && item.associated && item.profile == b.profile && (exact ? item.bssid == b.bssid : item.ssid == b.ssid);
-                });
-                if (match != current.interfaces.end()) {
-                    saw_association = true;
-                    if (usable_ipv4(match->address) && usable_ipv4(match->gateway)) {
-                        if (match->address == last_ip && match->gateway == last_gateway) return {};
-                        last_ip = match->address; last_gateway = match->gateway;
-                    } else { last_ip.clear(); last_gateway.clear(); }
-                } else { last_ip.clear(); last_gateway.clear(); }
-                if (!settle(300ms, stop)) break;
-            }
-            // The API cancels at adapter level, not by request ID. Don't tear down a
-            // different association that Windows or the user may already have restored.
-            const auto latest = snapshot({}, false);
-            const auto live = std::find_if(latest.interfaces.begin(), latest.interfaces.end(), [&](const auto& item) {
-                return equal_id(item.id, b.interface_id);
-            });
-            const bool another_link = live != latest.interfaces.end() && live->associated &&
-                (live->profile != b.profile || live->ssid != b.ssid || (exact && live->bssid != b.bssid));
-            const bool idle = live != latest.interfaces.end() && live->wlan_idle;
-            if (!another_link && !idle) {
-                const auto disconnect = WlanDisconnect(wlan.value, &info.InterfaceGuid, nullptr);
-                if (disconnect != ERROR_SUCCESS) {
-                    auto e = fail("WlanDisconnect", disconnect);
-                    e.request_unsettled = true;
-                    return e;
+            DOT11_SSID target_ssid{};
+            // Reverse label() losslessly, so a profile listing multiple SSIDs cannot
+            // silently try a different name from the one explicitly selected.
+            const std::string_view ssid = b.ssid;
+            for (std::size_t j = 0; j < ssid.size();) {
+                if (target_ssid.uSSIDLength == DOT11_SSID_MAX_LENGTH) return fail("SSID", ERROR_INVALID_DATA);
+                unsigned value = static_cast<unsigned char>(ssid[j++]);
+                if (value == '\\') {
+                    if (j + 3 > ssid.size() || ssid[j++] != 'x') return fail("SSID", ERROR_INVALID_DATA);
+                    const auto parsed = std::from_chars(ssid.data() + j, ssid.data() + j + 2, value, 16);
+                    if (parsed.ec != std::errc{} || parsed.ptr != ssid.data() + j + 2) return fail("SSID", ERROR_INVALID_DATA);
+                    j += 2;
                 }
+                target_ssid.ucSSID[target_ssid.uSSIDLength++] = static_cast<UCHAR>(value);
+            }
+            ConnectNotice notice(info.InterfaceGuid, profile);
+            const auto registered = WlanRegisterNotification(wlan.value, WLAN_NOTIFICATION_SOURCE_ACM, TRUE, ConnectNotice::callback, &notice, nullptr, nullptr);
+            // Unregistering waits for in-flight callbacks, so `notice` outlives every callback.
+            struct Unregister {
+                HANDLE handle; bool active;
+                ~Unregister() { if (active) WlanRegisterNotification(handle, WLAN_NOTIFICATION_SOURCE_NONE, TRUE, nullptr, nullptr, nullptr, nullptr); }
+            } unregister{wlan.value, registered == ERROR_SUCCESS};
+            WLAN_CONNECTION_PARAMETERS params{wlan_connection_mode_profile, profile, target_ssid.uSSIDLength ? &target_ssid : nullptr,
+                exact ? &desired : nullptr, dot11_BSS_type_infrastructure, 0};
+            const auto code = WlanConnect(wlan.value, &info.InterfaceGuid, &params, nullptr);
+            if (code) { auto e = fail("WlanConnect", code); e.wifi_failure = WifiFailure::request; return e; }
+            const auto matches = [&](const Interface& item) {
+                return equal_id(item.id, b.interface_id) && item.associated && item.profile == b.profile &&
+                    (b.ssid.empty() || item.ssid == b.ssid) && (!exact || item.bssid == b.bssid);
+            };
+            const auto current_match = [&](Snapshot& holder) -> const Interface* {
+                holder = snapshot(stop, false);
+                const auto it = std::find_if(holder.interfaces.begin(), holder.interfaces.end(), matches);
+                return it == holder.interfaces.end() ? nullptr : &*it;
+            };
+            // Phase A: association and authentication.
+            bool associated{};
+            const auto associate_until = Clock::now() + budget.association;
+            while (Clock::now() < associate_until && !stop.stop_requested()) {
+                if (notice.completed.load(std::memory_order_acquire)) {
+                    const auto reason = notice.reason.load(std::memory_order_acquire);
+                    if (reason != WLAN_REASON_CODE_SUCCESS)
+                        return reported(reason, "Windows reported that the connection did not complete", WifiFailure::association_unconfirmed);
+                }
+                Snapshot state;
+                if (current_match(state)) { associated = true; break; }
+                if (!settle(250ms, stop)) break;
+            }
+            if (!associated) {
+                // Request still pending (no completion, no association). Cancel it at adapter level
+                // unless Windows or the user already moved the adapter elsewhere.
+                const auto latest = snapshot({}, false);
+                const auto live = std::find_if(latest.interfaces.begin(), latest.interfaces.end(), [&](const auto& item) {
+                    return equal_id(item.id, b.interface_id);
+                });
+                const bool another_link = live != latest.interfaces.end() && live->associated && !matches(*live);
+                const bool idle = live != latest.interfaces.end() && live->wlan_idle;
+                if (!another_link && (!idle || stop.stop_requested())) {
+                    const auto disconnect = WlanDisconnect(wlan.value, &info.InterfaceGuid, nullptr);
+                    if (disconnect != ERROR_SUCCESS) {
+                        auto e = fail("WlanDisconnect", disconnect);
+                        e.request_unsettled = true;
+                        return e;
+                    }
+                    // Settled once the adapter is idle or Windows itself established an association
+                    // (auto-connect). Neither leaves a request of ours pending.
+                    const auto cleanup_until = Clock::now() + 3s;
+                    bool settled{};
+                    do {
+                        const auto state = snapshot({}, false);
+                        const auto adapter = std::find_if(state.interfaces.begin(), state.interfaces.end(), [&](const auto& item) {
+                            return equal_id(item.id, b.interface_id);
+                        });
+                        if (adapter != state.interfaces.end() && (adapter->wlan_idle || adapter->associated)) { settled = true; break; }
+                        std::this_thread::sleep_for(100ms);
+                    } while (Clock::now() < cleanup_until);
+                    if (!settled) return Error{"WlanDisconnect", ERROR_TIMEOUT, "Windows did not confirm Wi-Fi request cleanup", true};
+                }
+                if (stop.stop_requested()) return fail("WlanConnect cancelled", ERROR_CANCELLED);
+                const auto hint = notice.last_attempt_reason.load(std::memory_order_acquire);
+                return reported(hint, exact ? "Windows did not confirm the requested access point in time" :
+                    "Windows did not confirm the requested network in time", WifiFailure::association_unconfirmed);
+            }
+            if (timing) timing->association = elapsed();
+            if (progress) progress({WifiStage::obtaining_address, 0, 0, b.bssid});
+            // Phase B: usable IPv4 and gateway, observed twice in a row. Never disconnect here.
+            // A disconnection notice from the previous network may arrive late: only count those
+            // after this association, and require repeated misses before declaring it lost.
+            notice.disconnected.store(false, std::memory_order_release);
+            std::string last_ip, last_gateway;
+            unsigned misses{};
+            const auto address_until = Clock::now() + budget.address;
+            while (Clock::now() < address_until && !stop.stop_requested()) {
+                Snapshot state;
+                const auto* match = current_match(state);
+                misses = match ? 0 : misses + 1;
+                if (misses >= 3 && notice.disconnected.load(std::memory_order_acquire))
+                    return reported(notice.last_attempt_reason.load(), "The association was lost while Windows was configuring the address", WifiFailure::radio);
+                if (match && usable_ipv4(match->address) && usable_ipv4(match->gateway) && match->up) {
+                    if (match->address == last_ip && match->gateway == last_gateway) {
+                        if (timing) timing->usable = elapsed();
+                        return {};
+                    }
+                    last_ip = match->address; last_gateway = match->gateway;
+                } else { last_ip.clear(); last_gateway.clear(); }
+                if (!settle(400ms, stop)) break;
             }
             if (stop.stop_requested()) return fail("WlanConnect cancelled", ERROR_CANCELLED);
-            return Error{"WlanConnect", ERROR_TIMEOUT, saw_association ?
-                "Association observed but Windows did not stabilize usable IPv4 and gateway within 15 s" :
-                exact ? "Windows did not confirm requested profile/BSSID within 15 s" : "Windows did not confirm requested profile/SSID within 15 s"};
+            return Error{"DHCP", ERROR_TIMEOUT, "Associated; Windows has not yet reported a usable IPv4 address and gateway", false, WifiFailure::ip_unconfirmed};
         }
         return fail("WlanConnect interface", ERROR_NOT_FOUND);
     }
