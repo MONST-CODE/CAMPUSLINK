@@ -32,7 +32,7 @@ Si le réseau n’a pas de profil, **Ouvrir les paramètres Wi-Fi de Windows**, 
 
 ### Multi-chemin (0.7)
 
-La page **Multi-chemin** combine plusieurs liens **réellement indépendants** pour plus de débit et de résilience. Important : votre carte Wi-Fi est **un seul chemin** — obtenir plusieurs adresses IP sur un même réseau n’ajoute aucun débit (même temps d’antenne) et retire de la bande passante aux autres. Un vrai gain exige un vrai second lien : **téléphone partagé par câble USB**, seconde carte Wi-Fi/USB, ou **Ethernet**.
+La page **Multi-chemin** combine plusieurs liens **réellement indépendants** pour plus de débit et de résilience. Important : votre carte Wi-Fi est **un seul chemin** — obtenir plusieurs adresses IP sur un même réseau n’ajoute aucun débit (même temps d’antenne), c’est donc hors périmètre. Un vrai gain exige un vrai second lien : **téléphone partagé par câble USB**, seconde carte Wi-Fi/USB, ou **Ethernet**.
 
 **Détecter et mesurer les liens** liste chaque lien indépendant (adaptateur, adresse, passerelle) et teste l’Internet de chacun. Avec au moins deux liens, CAMPUSLINK répartit les nouvelles connexions entre eux selon leur qualité et bascule sur les autres si l’un tombe ; un lien cellulaire/USB reste en secours sauf si vous cochez **Utiliser le lien limité à pleine charge**. Le découpage d’un flux unique et l’agrégation transparente de tout le système nécessitent MPTCP ou une passerelle auto-hébergée (Piste 3, non livrée). En ligne de commande : `CampusLink --uplinks`.
 

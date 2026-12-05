@@ -9,9 +9,9 @@
 - **Honest aggregation.** With two or more real uplinks, a pure, unit-tested distributor
   (`distribute_connections`) spreads new connections across them weighted by health, keeps a
   metered/cellular link as backup/overflow unless allowed, and drops a dead link so the others take
-  over. The page states plainly that one radio cannot be multiplied: spoofing MAC/IP to claim several
-  addresses on one network adds no throughput on a single radio and only takes bandwidth from other
-  users — it is refused. Byte-level splitting of one stream and whole-system transparent aggregation
+  over. The page states plainly that one radio is one path: extra IP addresses claimed on a single
+  network share the same airtime and add no throughput, so multiplying addresses is out of scope.
+  Byte-level splitting of one stream and whole-system transparent aggregation
   remain Track 3 (MPTCP or a self-hosted gateway).
 - `CampusLink --uplinks` lists and measures the real uplinks and prints the distribution plan.
 - ADR 0004 Track 2 moved from deferred to **started** (application-level, no-privilege). 67 unit

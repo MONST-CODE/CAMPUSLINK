@@ -325,8 +325,9 @@ void keep_record(KeepState&, bool success, Clock::time_point now);
 // Aggregation combines SEVERAL REAL, INDEPENDENT uplinks. It never multiplies one radio: a single
 // Wi-Fi card is one path. Real throughput above the best single path needs a genuine second uplink
 // (phone USB tether, a second Wi-Fi/USB adapter, Ethernet). Every uplink here is a distinct physical
-// adapter with its own usable IPv4 address and gateway; nothing is spoofed and no extra address is
-// claimed on a network. This is the application-level, no-privilege mode: connections are spread
+// adapter with its own usable IPv4 address and gateway; extra addresses claimed on one network
+// share its airtime and add no throughput, so they are out of scope here. This is the
+// application-level, no-privilege mode: connections are spread
 // across uplinks (and failed over). Byte-level splitting of one stream and whole-system transparent
 // aggregation need MPTCP or a self-hosted gateway and stay Track 3.
 enum class UplinkKind { wifi, ethernet, cellular, other };

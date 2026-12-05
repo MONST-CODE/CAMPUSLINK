@@ -33,7 +33,7 @@
 
 - An uplink is counted only when it is a distinct physical adapter that is up with a usable IPv4 address and gateway; adapters reporting the same gateway are collapsed to one. Classification (Wi-Fi / Ethernet / cellular-tether) uses the adapter type and description and can mislabel an unusual device; it never affects correctness, only the label and the metered default.
 - `distribute_connections` is a pure, unit-tested planner. The local proxy that actually binds each outbound connection to the chosen interface is not yet shipped, so aggregation is not yet carried on live traffic in this build; uplink detection, measurement and the plan are. Enumeration/measurement were exercised on the reference PC (`--uplinks`, one Wi-Fi uplink, internet verified); the two-uplink path is `NOT_TESTED_ON_HARDWARE`.
-- One radio is one path: several IP addresses obtained on a single network (by any means) share the same airtime and add no throughput. CAMPUSLINK never spoofs addresses; real added throughput requires a genuinely separate uplink. Single-stream splitting and transparent whole-system aggregation need MPTCP or a self-hosted gateway (Track 3), not built.
+- One radio is one path: several IP addresses obtained on a single network (by any means) share the same airtime and add no throughput, so multiplying addresses is out of scope; real added throughput requires a genuinely separate uplink. Single-stream splitting and transparent whole-system aggregation need MPTCP or a self-hosted gateway (Track 3), not built.
 
 ## Research lab
 

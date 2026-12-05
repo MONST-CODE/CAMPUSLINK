@@ -106,7 +106,7 @@ Toute transition est décidée à partir d'observations du backend ; l'interface
 
 - Jamais de contournement d'authentification, de portail captif ou de politique d'un réseau non administré par l'utilisateur. Maximiser la réussite **dans l'autorisé** uniquement.
 - Jamais présenter un client simulé comme une radio, ni additionner des débits théoriques, ni annoncer un gain non mesuré.
-- Jamais usurper d’adresse MAC/IP pour obtenir plusieurs adresses sur un réseau : sur une radio unique cela n’ajoute aucun débit et retire de la bande passante aux autres usagers. Le multi-chemin n’agrège que des liens physiques réellement distincts.
+- Le multi-chemin n’agrège que des liens physiques réellement distincts. Obtenir plusieurs adresses sur une radio unique partage le même temps d’antenne et n’ajoute aucun débit : c’est hors périmètre.
 
 ## Étapes
 
