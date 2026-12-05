@@ -107,6 +107,17 @@ struct WifiMock final : net::Backend {
         return report;
     }
     net::Observation measure(const net::Interface&, const net::Scope&, std::stop_token) override { ++probes; return {}; }
+    net::InternetVerdict probe{net::InternetVerdict::not_run};
+    std::vector<std::string> added, removed;
+    bool reject_profile{};
+    std::optional<net::Error> add_profile(const std::string&, const std::string& xml) override {
+        if (reject_profile) return net::Error{"WlanSetProfile", 183, "exists"};
+        added.push_back(xml); return std::nullopt;
+    }
+    std::optional<net::Error> remove_profile(const std::string&, const std::string& name) override { removed.push_back(name); return std::nullopt; }
+    net::InternetCheck check_internet(const net::Interface&, std::stop_token) override {
+        net::InternetCheck c; c.verdict = probe; c.rtt_ms = 42; return c;
+    }
 };
 net::Interface wifi_interface(std::string id, std::string device) {
     net::Interface i; i.wireless = i.hardware_interface = i.wlan_idle = true; i.id = std::move(id); i.device_instance = std::move(device); return i;
@@ -624,6 +635,113 @@ int main() {
             require(mock.probes == 1 && mock.connections == (rollback ? 2u : 1u) &&
                 mock.interface.profile == (rollback ? "Previous" : "Authorized lab"), "unexpected probe or host mutation during restoration");
         }
+    });
+    check("profile XML for open and WPA2/WPA3-Personal networks; keys validated and escaped", [] {
+        using net::WifiAuth; using net::KeyProblem;
+        require(net::check_key(WifiAuth::wpa2_personal, "short") == KeyProblem::too_short &&
+            net::check_key(WifiAuth::wpa2_personal, "") == KeyProblem::empty &&
+            net::check_key(WifiAuth::wpa3_personal, std::string(64, 'a')) == KeyProblem::too_long &&
+            net::check_key(WifiAuth::wpa2_personal, std::string(64, 'a')) == KeyProblem::none &&
+            net::check_key(WifiAuth::wpa2_personal, "caf\xC3\xA9-pass") == KeyProblem::invalid_character &&
+            net::check_key(WifiAuth::open, "") == KeyProblem::none, "key validation");
+        const auto xml = net::profile_xml("Caf\\xc3\\xa9 <&>", WifiAuth::wpa2_personal, "p&ss<word>", true);
+        require(xml && xml->find("<hex>436166C3A9203C263E</hex>") != std::string::npos &&
+            xml->find("<name>Caf\xC3\xA9 &lt;&amp;&gt;</name>") != std::string::npos &&
+            xml->find("<keyMaterial>p&amp;ss&lt;word&gt;</keyMaterial>") != std::string::npos &&
+            xml->find("<authentication>WPA2PSK</authentication>") != std::string::npos &&
+            xml->find("<connectionMode>auto</connectionMode>") != std::string::npos, "WPA2 profile XML");
+        const auto open = net::profile_xml("Guest", WifiAuth::open, "", false);
+        require(open && open->find("<encryption>none</encryption>") != std::string::npos && open->find("sharedKey") == std::string::npos &&
+            open->find("manual") != std::string::npos, "open profile XML");
+        require(net::profile_xml("Lab", WifiAuth::wpa3_personal, "longenough", true)->find("WPA3SAE") != std::string::npos, "WPA3 profile");
+        require(!net::profile_xml("eduroam", WifiAuth::enterprise, "x", true) && !net::profile_xml("Lab", WifiAuth::wpa2_personal, "short", true) &&
+            !net::profile_xml("", WifiAuth::open, "", true) && !net::profile_xml(std::string(33, 'a'), WifiAuth::open, "", true), "unsupported profile accepted");
+        std::string secret = "secret-key";
+        net::wipe(secret);
+        require(secret.empty(), "secret not wiped");
+    });
+    check("new network: profile kept on success, withdrawn when the key is rejected", [] {
+        auto fresh = target; fresh.profile.clear(); fresh.auth = net::WifiAuth::wpa2_personal;
+        auto second = fresh; second.bssid.back() = '3';
+        WifiMock ok; ok.topology.interfaces = {wifi_interface("wifi0", "radio0")}; ok.report = net::Reachability::internet;
+        const auto r = net::connect_new_network(ok, fresh, {{fresh, second}, {}}, {}, {}, {"correct-horse", true});
+        require(r.status == net::WifiStatus::internet_reported && r.profile_created && !r.profile_removed && ok.added.size() == 1 && ok.removed.empty() &&
+            r.link && r.link->profile == "Lab simulated", "successful new network not kept");
+        WifiMock bad; bad.topology.interfaces = {wifi_interface("wifi0", "radio0")}; bad.fail_all = true; bad.failure_class = net::WifiFailure::authentication;
+        const auto f = net::connect_new_network(bad, fresh, {{fresh, second}, {}}, {}, {}, {"wrong-password", true});
+        require(f.status == net::WifiStatus::failed && f.profile_removed && bad.removed == std::vector<std::string>{"Lab simulated"} &&
+            bad.pinned == 1, "rejected key left a profile or tried another access point");
+        WifiMock exists; exists.topology.interfaces = {wifi_interface("wifi0", "radio0")}; exists.reject_profile = true;
+        const auto e = net::connect_new_network(exists, fresh, {{fresh}, {}}, {}, {}, {"correct-horse", true});
+        require(e.status == net::WifiStatus::failed && exists.pinned == 0 && e.attempts.size() == 1 &&
+            e.attempts[0].error->wifi_failure == net::WifiFailure::profile, "profile creation failure not reported");
+        WifiMock invalid;
+        require(net::connect_new_network(invalid, fresh, {{fresh}, {}}, {}, {}, {"short", true}).status == net::WifiStatus::invalid && invalid.added.empty(),
+            "invalid key reached Windows");
+        auto saved = fresh; saved.profile = "Existing";
+        require(net::connect_new_network(invalid, saved, {{saved}, {}}, {}, {}, {"correct-horse", true}).status == net::WifiStatus::invalid, "saved network re-created");
+    });
+    check("CAMPUSLINK Internet check decides the outcome when conclusive", [] {
+        net::WifiPolicy policy; policy.budget.internet = 3s;
+        WifiMock b; b.topology.interfaces = {wifi_interface("wifi0", "radio0")}; b.report = net::Reachability::local_only; b.probe = net::InternetVerdict::internet;
+        const auto t0 = net::Clock::now();
+        const auto r = net::connect_wifi(b, target, {{target}, {}}, net::WifiMode::normal, {}, policy);
+        require(r.status == net::WifiStatus::internet_reported && r.check && r.check->rtt_ms == 42 && b.reach_calls == 1 &&
+            net::Clock::now() - t0 < 1s, "verified Internet waited for Windows");
+        WifiMock p; p.topology.interfaces = {wifi_interface("wifi0", "radio0")}; p.report = net::Reachability::internet; p.probe = net::InternetVerdict::portal;
+        require(net::connect_wifi(p, target, {{target}, {}}, net::WifiMode::normal, {}, policy).status == net::WifiStatus::portal, "intercepted probe not a portal");
+        WifiMock d; d.topology.interfaces = {wifi_interface("wifi0", "radio0")}; d.report = net::Reachability::internet; d.probe = net::InternetVerdict::dns_failed;
+        const auto dr = net::connect_wifi(d, target, {{target}, {}}, net::WifiMode::normal, {}, policy);
+        require(dr.status == net::WifiStatus::internet_reported && dr.check && dr.check->verdict == net::InternetVerdict::dns_failed, "inconclusive check hid Windows' report");
+    });
+    check("probe responses: exact body, redirects, 511, sanitized portal URLs", [] {
+        using net::InternetVerdict;
+        require(net::classify_probe_response("HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nMicrosoft Connect Test").verdict == InternetVerdict::internet, "probe body");
+        const auto redirect = net::classify_probe_response("HTTP/1.1 302 Found\r\nlocation: https://portal.campus.example/login?x=1\r\n\r\n");
+        require(redirect.verdict == InternetVerdict::portal && redirect.portal_url == "https://portal.campus.example/login?x=1", "redirect portal");
+        require(net::classify_probe_response("HTTP/1.1 200 OK\r\n\r\n<html>Sign in</html>").verdict == InternetVerdict::portal, "200 portal page");
+        require(net::classify_probe_response("HTTP/1.1 511 Network Authentication Required\r\n\r\n").verdict == InternetVerdict::portal, "511");
+        require(net::classify_probe_response("garbage").verdict == InternetVerdict::unreachable &&
+            net::classify_probe_response("").verdict == InternetVerdict::unreachable, "garbage accepted");
+        require(net::classify_probe_response("HTTP/1.1 302 Found\r\nLocation: javascript:alert(1)\r\n\r\n").portal_url.empty() &&
+            net::sanitize_portal_url("file:///C:/x").empty() && net::sanitize_portal_url("http://a b").empty() &&
+            net::sanitize_portal_url("http:///x").empty() && net::sanitize_portal_url(" http://10.0.0.1/login ") == "http://10.0.0.1/login", "unsafe portal URL accepted");
+        require(*net::median_of({30, 10, 20}) == 20 && *net::jitter_of({10, 20, 15}) == 7.5 && !net::median_of({}) && !net::jitter_of({1}), "statistics");
+        const auto q = net::dns_query("www.msftconnecttest.com", 0x1234);
+        auto reply = q; reply[2] = 0x81; reply[3] = 0x80; reply[7] = 2;
+        const std::vector<std::uint8_t> cname{0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12};
+        const std::vector<std::uint8_t> a{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 13, 107, 4, 52};
+        reply.insert(reply.end(), cname.begin(), cname.end()); reply.insert(reply.end(), a.begin(), a.end());
+        const auto addr = net::dns_first_a(q, reply);
+        require(addr && (*addr)[0] == 13 && (*addr)[3] == 52, "CNAME-chained A record");
+        auto bad = reply; bad[1] ^= 1;
+        require(!net::dns_first_a(q, bad) && !net::dns_first_a(q, std::span(reply.data(), q.size() + 5)), "malformed DNS reply accepted");
+    });
+    check("keep connected: grace, bounded backoff, reassociation, portal and user's other network", [] {
+        using net::KeepAction;
+        const net::KeepTarget keep{"wifi0", "Campus", "Campus", "Privacy bit set (suite unverified)"};
+        net::KeepState st;
+        auto adapter = wifi_interface("wifi0", "radio0");
+        const auto t = net::Clock::now();
+        require(net::keep_decide(keep, st, &adapter, std::nullopt, t) == KeepAction::wait_windows, "no grace for Windows auto-connect");
+        require(net::keep_decide(keep, st, &adapter, std::nullopt, t + 9s) == KeepAction::reconnect, "lost link not reconnected");
+        net::keep_record(st, false, t + 9s);
+        require(net::keep_decide(keep, st, &adapter, std::nullopt, t + 12s) == KeepAction::backoff &&
+            net::keep_decide(keep, st, &adapter, std::nullopt, t + 20s) == KeepAction::reconnect, "first backoff not 10 s");
+        net::keep_record(st, false, t + 20s);
+        require(net::keep_decide(keep, st, &adapter, std::nullopt, t + 39s) == KeepAction::backoff, "second backoff not 20 s");
+        require(net::keep_backoff(0) == 10s && net::keep_backoff(4) == 160s && net::keep_backoff(9) == 5min, "backoff schedule");
+        adapter.associated = true; adapter.ssid = "Campus"; adapter.profile = "Campus";
+        net::keep_record(st, true, t + 40s);
+        require(net::keep_decide(keep, st, &adapter, net::InternetVerdict::unreachable, t + 50s) == KeepAction::none &&
+            net::keep_decide(keep, st, &adapter, std::nullopt, t + 55s) == KeepAction::none &&
+            net::keep_decide(keep, st, &adapter, net::InternetVerdict::dns_failed, t + 60s) == KeepAction::none &&
+            net::keep_decide(keep, st, &adapter, net::InternetVerdict::unreachable, t + 70s) == KeepAction::reassociate, "three misses do not reassociate");
+        require(net::keep_decide(keep, st, &adapter, net::InternetVerdict::portal, t + 80s) == KeepAction::portal, "portal retried");
+        require(net::keep_decide(keep, st, &adapter, net::InternetVerdict::unreachable, t + 90s) == KeepAction::none &&
+            net::keep_decide(keep, st, &adapter, net::InternetVerdict::internet, t + 95s) == KeepAction::none && st.internet_misses == 0, "Internet did not reset misses");
+        adapter.ssid = "Other";
+        require(net::keep_decide(keep, st, &adapter, std::nullopt, t + 100s) == KeepAction::other_network, "fought the user's network choice");
     });
     check("50k logical clients deterministic completion", [] {
         sim::Lab lab({50000, 50000, 250, 42, Scenario::healthy});

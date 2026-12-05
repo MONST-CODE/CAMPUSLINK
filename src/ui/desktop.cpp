@@ -62,6 +62,12 @@ struct View {
     std::vector<net::WifiHistory> wifi_history;
     std::vector<net::NetworkRecord> networks;                    // per-environment memory (ADR 0004)
     std::optional<net::RoamSuggestion> roam;                     // proposed stronger access point, user decides
+    std::optional<net::InternetCheck> check;                      // CAMPUSLINK's latest active check of the current link
+    bool checking{};                                              // an Internet check is running
+    std::optional<net::KeepTarget> keep;                          // network kept connected (user's explicit choice)
+    net::KeepAction keep_action{net::KeepAction::none};           // latest decision, for display
+    unsigned keep_failures{}, keep_reconnections{};
+    net::Clock::time_point keep_next{}, keep_last_success{};
     std::optional<std::array<lab::Result, 3>> path_lab;
     int path_lab_scenario{};
     std::vector<net::Scope> scopes;
@@ -99,25 +105,64 @@ class Worker {
     std::vector<net::NetworkRecord> memory_; // authoritative; touched only on the worker task thread
     std::atomic_bool monitor_on_{false};
     std::atomic<long long> dismiss_until_ns_{};
+    // Keep-connected state: decided on the monitor thread, updated by reconnection tasks.
+    std::mutex keep_lock_, thread_lock_;
+    std::optional<net::KeepTarget> keep_;
+    net::KeepState keep_state_;
     std::jthread thread_; // callbacks cannot outlive their state
+    static constexpr auto check_period = 30s; // active Internet check cadence while watching/keeping
     void monitor_loop(std::stop_token st) {
+        auto next_check = net::Clock::now();
         while (!st.stop_requested()) {
-            if (monitor_on_.load() && !busy_.load()) {
+            const bool keeping = [&] { const std::lock_guard hold(keep_lock_); return keep_.has_value(); }();
+            if ((monitor_on_.load() || keeping) && !busy_.load()) {
                 auto snap = net::platform().inspect(st);
                 auto reach = reachability(snap);
                 const net::Interface* active{};
                 for (const auto& i : snap.interfaces) if (i.wireless && i.associated) { active = &i; break; }
                 std::optional<net::RoamSuggestion> roam;
-                if (active && net::Clock::now().time_since_epoch().count() >= dismiss_until_ns_.load()) {
-                    const auto saved = copy();
+                const auto saved = copy();
+                if (monitor_on_.load() && active && net::Clock::now().time_since_epoch().count() >= dismiss_until_ns_.load()) {
                     if (saved.scan_at != net::Clock::time_point{} && net::Clock::now() - saved.scan_at < net::wifi_scan_ttl)
                         roam = net::suggest_roam(*active, saved.discovery, snap, roam_weak_floor, roam_min_gain);
                 }
-                update([&](View& v) { v.hardware = std::move(snap); v.reach = std::move(reach); v.inspected_at = net::Clock::now(); v.roam = roam; });
+                std::optional<net::InternetCheck> fresh;
+                if (active && usable_ipv4_link(*active) && net::Clock::now() >= next_check && !st.stop_requested()) {
+                    update([](View& v) { v.checking = true; });
+                    fresh = net::platform().check_internet(*active, st);
+                    next_check = net::Clock::now() + check_period;
+                    if (fresh->verdict == net::InternetVerdict::not_run) fresh.reset();
+                }
+                std::optional<std::pair<net::KeepAction, net::KeepTarget>> act;
+                net::KeepState keep_view;
+                std::optional<net::KeepTarget> target;
+                {
+                    const std::lock_guard hold(keep_lock_);
+                    if (keep_) {
+                        const net::Interface* adapter{};
+                        for (const auto& i : snap.interfaces) if (i.id == keep_->interface_id) { adapter = &i; break; }
+                        const auto action = net::keep_decide(*keep_, keep_state_, adapter,
+                            fresh ? std::optional<net::InternetVerdict>(fresh->verdict) : std::nullopt, net::Clock::now());
+                        if (action == net::KeepAction::reconnect || action == net::KeepAction::reassociate) act.emplace(action, *keep_);
+                        if (action == net::KeepAction::other_network) keep_.reset(); // the user chose another network
+                        keep_view = keep_state_;
+                        update([&](View& v) {
+                            v.keep_action = action; v.keep_failures = keep_view.failures; v.keep_next = keep_view.next_try;
+                            if (action == net::KeepAction::other_network) v.keep.reset();
+                        });
+                    }
+                }
+                update([&](View& v) {
+                    v.hardware = std::move(snap); v.reach = std::move(reach); v.inspected_at = net::Clock::now(); v.roam = roam;
+                    if (fresh) v.check = std::move(fresh);
+                    v.checking = false;
+                });
+                if (act) keep_task(act->first, act->second);
             }
             for (int i = 0; i < 40 && !st.stop_requested(); ++i) std::this_thread::sleep_for(100ms);
         }
     }
+    static bool usable_ipv4_link(const net::Interface& i) { return net::usable_ipv4(i.address) && net::usable_ipv4(i.gateway); }
     std::jthread monitor_; // declared after thread_: stops and joins first on destruction
     std::vector<net::NetworkRecord> load_networks() const {
         try { return net::decode_networks(read("networks-v1.conf", net::network_memory_bytes)).value_or(std::vector<net::NetworkRecord>{}); }
@@ -143,7 +188,7 @@ public:
     bool busy() const { return busy_.load(); }
     bool paused() const { return paused_.load(); }
     void pause() { paused_ = !paused_.load(); }
-    void stop() { thread_.request_stop(); }
+    void stop() { const std::lock_guard hold(thread_lock_); thread_.request_stop(); }
     View copy() const { const std::lock_guard hold(lock_); return view_; }
     void copy_if_changed(View& destination, std::size_t& seen) const {
         const std::lock_guard hold(lock_);
@@ -161,6 +206,8 @@ public:
         if (busy_.exchange(true)) return;
         paused_ = false;
         try {
+            // Tasks start from the UI thread or, for automatic reconnection, the monitor thread.
+            const std::lock_guard hold(thread_lock_);
             thread_ = std::jthread([this, label = std::string(name), task = std::move(task)](std::stop_token token) {
                 try {
                     log("INFO", label, english(Key::Started));
@@ -228,56 +275,155 @@ public:
             });
         });
     }
+    // Shared start of every connection task: cooldown and scan freshness, then the progress sink.
+    View begin_wifi(const net::Bss& selected, net::WifiMode mode, bool automatic) {
+        const auto now = net::Clock::now();
+        if (!automatic && now - last_wifi_ < wifi_cooldown) throw std::runtime_error(english(Key::WifiCooldown));
+        auto saved = copy();
+        if (saved.scan_at == net::Clock::time_point{} || now - saved.scan_at >= net::wifi_scan_ttl)
+            throw std::runtime_error(english(Key::WifiCannotStart));
+        last_wifi_ = now;
+        update([&](View& v) {
+            v.wifi.reset(); v.wifi_mode = mode; v.wifi_ready = now + wifi_cooldown; v.roam.reset();
+            v.wifi_progress = net::WifiProgress{net::WifiStage::preparing, 0, 0, selected.bssid};
+        });
+        return saved;
+    }
+    net::WifiPolicy policy_for(const View& saved, const net::Bss& selected, bool sweep) {
+        net::WifiPolicy policy{net::wifi_default_attempts, saved.scan_at, saved.wifi_history};
+        policy.progress = [this](const net::WifiProgress& p) { update([&](View& v) { v.wifi_progress = p; }); };
+        policy.sweep = sweep;
+        if (const auto* r = net::find_record(memory_, selected.ssid, selected.security)) policy.memory = *r;
+        return policy;
+    }
+    static bool usable_status(net::WifiStatus st) {
+        return st == net::WifiStatus::internet_reported || st == net::WifiStatus::local_link || st == net::WifiStatus::portal;
+    }
+    // Learn from the outcome and publish it. A usable link (even portal/local-only) is a success for
+    // this network; only a validated failure counts against it. Ambiguous ends are not recorded.
+    void finish_wifi(const net::Bss& selected, net::WifiMode mode, net::WifiResult result, std::stop_token stop) {
+        for (const auto& attempt : result.attempts) if (attempt.error) log("WARN", "handoff", attempt.error->operation, attempt.error->code);
+        const auto epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto st = result.status;
+        const bool usable = result.link && usable_status(st);
+        std::optional<unsigned> assoc_ms, dhcp_ms;
+        if (!result.attempts.empty()) {
+            const auto& a = result.attempts.back();
+            if (a.timing.association) assoc_ms = static_cast<unsigned>(a.timing.association->count());
+            if (a.timing.usable) dhcp_ms = static_cast<unsigned>(a.timing.usable->count());
+        }
+        if (usable) net::record_outcome(memory_, selected.ssid, selected.security, true, st == net::WifiStatus::portal, result.link->bssid, assoc_ms, dhcp_ms, epoch);
+        else if (st == net::WifiStatus::failed && !result.profile_removed) net::record_outcome(memory_, selected.ssid, selected.security, false, false, {}, {}, {}, epoch);
+        if (usable || st == net::WifiStatus::failed) persist_networks();
+        auto hardware = net::platform().inspect({});
+        auto reach = reachability(hardware);
+        update([&](View& v) {
+            v.networks = memory_;
+            // Only association-level outcomes describe an access point; address and
+            // authentication problems are network-wide and must not demote a BSSID.
+            if (mode == net::WifiMode::assisted && st != net::WifiStatus::cancelled && st != net::WifiStatus::request_unsettled &&
+                st != net::WifiStatus::recovery_failed && !stop.stop_requested()) {
+                for (const auto& a : result.attempts) {
+                    if (a.error && !net::retry_elsewhere(a.error->wifi_failure)) continue;
+                    if (v.wifi_history.size() >= 64) v.wifi_history.erase(v.wifi_history.begin());
+                    v.wifi_history.push_back({a.candidate, result.finished, !a.error});
+                }
+            }
+            if (result.check) v.check = result.check;
+            v.wifi = std::move(result); v.hardware = std::move(hardware); v.reach = std::move(reach);
+            v.inspected_at = net::Clock::now(); v.wifi_progress.reset();
+            v.status = english(Key::WifiResults);
+        });
+    }
     void wifi(net::Bss selected, net::WifiMode mode, bool sweep = false) {
         run(english(mode == net::WifiMode::normal ? Key::WifiNormal : Key::WifiAssist), [this, selected = std::move(selected), mode, sweep](auto stop) {
-            const auto now = net::Clock::now();
-            if (now - last_wifi_ < wifi_cooldown) throw std::runtime_error(english(Key::WifiCooldown));
-            const auto saved = copy();
-            if (saved.scan_at == net::Clock::time_point{} || now - saved.scan_at >= net::wifi_scan_ttl)
-                throw std::runtime_error(english(Key::WifiCannotStart));
-            last_wifi_ = now;
+            const auto saved = begin_wifi(selected, mode, false);
+            auto result = net::connect_wifi(net::platform(), selected, saved.discovery, mode, stop, policy_for(saved, selected, sweep));
+            finish_wifi(selected, mode, std::move(result), stop);
+        });
+    }
+    // Network without a Windows profile: CAMPUSLINK creates it (Windows stores the key), connects,
+    // and withdraws it if the network rejects it. The key is wiped as soon as it has been used.
+    void join_new(net::Bss selected, std::string key, bool auto_connect) {
+        auto shared = std::make_shared<std::string>(std::move(key));
+        struct Wipe { std::shared_ptr<std::string> k; ~Wipe() { if (k) net::wipe(*k); } };
+        auto guard = std::make_shared<Wipe>(Wipe{shared});
+        run(english(Key::JoinNewTask), [this, selected = std::move(selected), shared, guard, auto_connect](auto stop) {
+            const auto saved = begin_wifi(selected, net::WifiMode::assisted, false);
+            auto result = net::connect_new_network(net::platform(), selected, saved.discovery, stop, policy_for(saved, selected, false),
+                                                   {std::move(*shared), auto_connect});
+            net::wipe(*shared);
+            finish_wifi(selected, net::WifiMode::assisted, std::move(result), stop);
+        });
+    }
+    // On-demand active check of the current Wi-Fi link.
+    void check_now() {
+        run(english(Key::InternetCheckTask), [this](auto stop) {
+            auto snap = net::platform().inspect(stop);
+            const net::Interface* active{};
+            for (const auto& i : snap.interfaces) if (i.wireless && i.associated) { active = &i; break; }
+            if (!active) throw std::runtime_error(english(Key::NotConnected));
+            update([](View& v) { v.checking = true; });
+            auto check = net::platform().check_internet(*active, stop);
+            auto reach = reachability(snap);
             update([&](View& v) {
-                v.wifi.reset(); v.wifi_mode = mode; v.wifi_ready = now + wifi_cooldown; v.roam.reset();
-                v.wifi_progress = net::WifiProgress{net::WifiStage::preparing, 0, 0, selected.bssid};
+                if (check.verdict != net::InternetVerdict::not_run) v.check = std::move(check);
+                v.checking = false; v.hardware = std::move(snap); v.reach = std::move(reach); v.inspected_at = net::Clock::now();
+                v.status = english(Key::InternetCheckDone);
             });
-            net::WifiPolicy policy{net::wifi_default_attempts, saved.scan_at, saved.wifi_history};
-            policy.progress = [this](const net::WifiProgress& p) { update([&](View& v) { v.wifi_progress = p; }); };
-            policy.sweep = sweep;
-            if (const auto* r = net::find_record(memory_, selected.ssid, selected.security)) policy.memory = *r;
-            auto result = net::connect_wifi(net::platform(), selected, saved.discovery, mode, stop, policy);
-            for (const auto& attempt : result.attempts) if (attempt.error) log("WARN", "handoff", attempt.error->operation, attempt.error->code);
-            // Learn from the outcome: a usable link (even portal/local-only) is a success for this
-            // network; only a validated failure counts against it. Ambiguous ends are not recorded.
-            const auto epoch = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-            const auto st = result.status;
-            const bool usable = result.link && (st == net::WifiStatus::internet_reported || st == net::WifiStatus::local_link || st == net::WifiStatus::portal);
-            std::optional<unsigned> assoc_ms, dhcp_ms;
-            if (!result.attempts.empty()) {
-                const auto& a = result.attempts.back();
-                if (a.timing.association) assoc_ms = static_cast<unsigned>(a.timing.association->count());
-                if (a.timing.usable) dhcp_ms = static_cast<unsigned>(a.timing.usable->count());
-            }
-            if (usable) net::record_outcome(memory_, selected.ssid, selected.security, true, st == net::WifiStatus::portal, result.link->bssid, assoc_ms, dhcp_ms, epoch);
-            else if (st == net::WifiStatus::failed) net::record_outcome(memory_, selected.ssid, selected.security, false, false, {}, {}, {}, epoch);
-            if (usable || st == net::WifiStatus::failed) persist_networks();
-            auto hardware = net::platform().inspect({});
-            auto reach = reachability(hardware);
+        });
+    }
+    // Keep connected: explicit, session-only. Off clears everything; on targets the current link.
+    void set_keep(std::optional<net::KeepTarget> target) {
+        {
+            const std::lock_guard hold(keep_lock_);
+            keep_ = target; keep_state_ = {};
+        }
+        update([&](View& v) { v.keep = target; v.keep_action = net::KeepAction::none; v.keep_failures = 0; v.keep_next = {}; });
+    }
+    // One bounded automatic reconnection. Scans (the decision needs a fresh view), then connects with
+    // assistance across every saved access point of the kept network. Never another network.
+    void keep_task(net::KeepAction action, net::KeepTarget target) {
+        run(english(Key::KeepTask), [this, action, target](auto stop) {
+            bool success{};
+            struct Record { Worker& w; bool& ok; ~Record() {
+                const std::lock_guard hold(w.keep_lock_);
+                net::keep_record(w.keep_state_, ok, net::Clock::now());
+                const auto st = w.keep_state_;
+                w.update([&](View& v) { v.keep_failures = st.failures; v.keep_next = st.next_try; if (ok) { ++v.keep_reconnections; v.keep_last_success = net::Clock::now(); } });
+            } } record{*this, success};
+            last_scan_ = net::Clock::now();
+            update([&](View& v) { v.scanning = true; v.scan_ready = last_scan_ + scan_cooldown; });
+            auto hardware = net::platform().inspect(stop);
+            auto data = net::platform().scan(stop);
+            if (stop.stop_requested()) return;
             update([&](View& v) {
-                v.networks = memory_;
-                // Only association-level outcomes describe an access point; address and
-                // authentication problems are network-wide and must not demote a BSSID.
-                if (mode == net::WifiMode::assisted && result.status != net::WifiStatus::cancelled &&
-                    result.status != net::WifiStatus::request_unsettled && result.status != net::WifiStatus::recovery_failed && !stop.stop_requested()) {
-                    for (const auto& a : result.attempts) {
-                        if (a.error && !net::retry_elsewhere(a.error->wifi_failure)) continue;
-                        if (v.wifi_history.size() >= 64) v.wifi_history.erase(v.wifi_history.begin());
-                        v.wifi_history.push_back({a.candidate, result.finished, !a.error});
-                    }
+                v.hardware = hardware; v.discovery = data; v.scan_at = net::Clock::now(); v.inspected_at = v.scan_at; v.scanning = false;
+            });
+            std::vector<net::Bss> members;
+            for (const auto& b : data.bss)
+                if (b.interface_id == target.interface_id && b.ssid == target.ssid && b.profile == target.profile && b.infrastructure) members.push_back(b);
+            if (members.empty()) { log("WARN", "keep", english(Key::KeepNotVisible)); update([](View& v) { v.status = english(Key::KeepNotVisible); }); return; }
+            std::sort(members.begin(), members.end(), [](const auto& x, const auto& y) { return x.rssi > y.rssi; });
+            const auto* memory = net::find_record(memory_, members.front().ssid, members.front().security);
+            std::optional<net::Bss> start;
+            const net::Interface* current{};
+            for (const auto& i : hardware.interfaces) if (i.id == target.interface_id) current = &i;
+            if (action == net::KeepAction::reassociate && current && current->associated) {
+                // Internet stalled on this access point: prefer another one of the same network.
+                for (const auto& b : members) if (b.bssid != current->bssid && b.rssi >= -78) { start = b; break; }
+                if (!start) { // no alternative in range: rejoin from scratch so Windows renegotiates
+                    if (auto e = net::platform().disconnect(target.interface_id)) log("WARN", "keep", e->operation, e->code);
                 }
-                v.wifi = std::move(result); v.hardware = std::move(hardware); v.reach = std::move(reach);
-                v.inspected_at = net::Clock::now(); v.wifi_progress.reset();
-                v.status = english(Key::WifiResults);
-            });
+            }
+            if (!start) {
+                const auto choice = net::recommend_start(members, memory);
+                start = choice ? members[choice->index] : members.front();
+            }
+            const auto saved = begin_wifi(*start, net::WifiMode::assisted, true);
+            auto result = net::connect_wifi(net::platform(), *start, saved.discovery, net::WifiMode::assisted, stop, policy_for(saved, *start, true));
+            success = result.status == net::WifiStatus::internet_reported || result.status == net::WifiStatus::portal;
+            finish_wifi(*start, net::WifiMode::assisted, std::move(result), stop);
         });
     }
     void clear_wifi_history() { update([](View& v) { v.wifi_history.clear(); }); }
@@ -611,6 +757,19 @@ Key failure_advice(net::WifiFailure f) {
     return Key::WifiFailed;
 }
 
+Key auth_key(net::WifiAuth a) {
+    switch (a) {
+    case net::WifiAuth::open: return Key::AuthOpen;
+    case net::WifiAuth::wpa2_personal: return Key::AuthWpa2;
+    case net::WifiAuth::wpa3_personal: return Key::AuthWpa3;
+    case net::WifiAuth::enterprise: return Key::AuthEnterprise;
+    case net::WifiAuth::owe: return Key::AuthOwe;
+    case net::WifiAuth::legacy: return Key::AuthLegacy;
+    case net::WifiAuth::unknown: break;
+    }
+    return Key::Secured;
+}
+std::string ms_text(std::optional<double> v) { return v ? format("%.0f", *v) : std::string("—"); }
 // A network as people think of it: one name, possibly many access points and adapters.
 struct Network {
     std::string key, ssid, label, security;
@@ -619,6 +778,7 @@ struct Network {
     unsigned bands{}; // 1 = 2.4 GHz, 2 = 5 GHz, 4 = 6 GHz
     bool saved{}, secured{}, connected{};
     std::size_t access_points{};
+    net::WifiAuth auth{net::WifiAuth::unknown};
 };
 std::vector<Network> group_networks(const View& v) {
     std::map<std::string, Network> groups;
@@ -636,6 +796,7 @@ std::vector<Network> group_networks(const View& v) {
         n.best_rssi = std::max(n.best_rssi, b.rssi);
         n.bands |= b.mhz >= 5925 ? 4u : b.mhz >= 4900 ? 2u : 1u;
         n.saved = n.saved || !b.profile.empty();
+        if (n.auth == net::WifiAuth::unknown) n.auth = b.auth;
     }
     std::vector<Network> out;
     out.reserve(groups.size());
@@ -675,7 +836,7 @@ struct Screen {
     std::string start_bssid;        // assisted start access point (bssid + interface)
     std::string start_interface;
     bool fixture{};                 // smoke rendering with sample data; never set in normal use
-    bool assisted_sweep{}, pending_sweep{};  // try every saved access point of the SSID (ADR 0004)
+    bool assisted_sweep{true}, pending_sweep{};  // try every saved access point of the SSID (ADR 0004)
     bool switch_requested{}, trial_requested{}; // deferred OpenPopup (see request/start_wifi)
 
     sim::Config config;
@@ -686,6 +847,9 @@ struct Screen {
     int path_scenario{};
     bool path_consent{};
     bool watch_link{};  // optional link-quality watch (ADR 0004); session-only
+    std::array<char, 72> key_buffer{};  // new-network passphrase; wiped on submit and on selection change
+    bool show_key{}, auto_connect{true};
+    void wipe_key() { for (auto& ch : key_buffer) { volatile char* q = &ch; *q = 0; } show_key = false; }
     View view;
     void request(std::vector<net::Experiment> experiments, bool from_queue = false) {
         confirmation_queue = from_queue;
@@ -699,7 +863,13 @@ struct Screen {
 #endif
     }
     // Windows' own captive-portal probe target: it redirects to the sign-in page when one exists.
-    void open_sign_in() { SDL_OpenURL("http://www.msftconnecttest.com/redirect"); }
+    // The portal's own address when CAMPUSLINK's probe saw the redirect; otherwise Windows' probe
+    // target, which redirects to the sign-in page when one exists.
+    void open_sign_in() {
+        const auto& url = view.check && !view.check->portal_url.empty() ? view.check->portal_url :
+            view.wifi && view.wifi->check && !view.wifi->check->portal_url.empty() ? view.wifi->check->portal_url : std::string{};
+        SDL_OpenURL(url.empty() ? "http://www.msftconnecttest.com/redirect" : url.c_str());
+    }
     const net::Interface* active_wifi() const {
         for (const auto& i : view.hardware.interfaces) if (i.wireless && i.associated) return &i;
         return nullptr;
@@ -787,68 +957,135 @@ struct Screen {
     }
 
     // ---- connection workspace ---------------------------------------------------------------
-    void current_connection_card(Worker& worker) {
+    // ---- status hero: what the user needs at a glance -------------------------------------------
+    struct HeroState { Key label; Tone tone; };
+    HeroState hero_state(const net::Interface* active) const {
         const auto& c = colors();
-        if (!w::begin_card(c, "current")) { w::end_card(); return; }
+        if (view.wifi_progress) return {Key::HeroConnecting, c.info};
+        const bool keep_busy = view.keep && (view.keep_action == net::KeepAction::reconnect || view.keep_action == net::KeepAction::backoff ||
+                                             view.keep_action == net::KeepAction::wait_windows || view.keep_action == net::KeepAction::reassociate);
+        if (!active) return keep_busy ? HeroState{Key::HeroReconnecting, c.warning} : HeroState{Key::NotConnected, c.neutral};
+        const bool recent = view.check && view.check->at != net::Clock::time_point{} && net::Clock::now() - view.check->at < 3min;
+        if (recent) switch (view.check->verdict) {
+            case net::InternetVerdict::internet: return {Key::HeroInternetVerified, c.success};
+            case net::InternetVerdict::portal: return {Key::PortalReported, c.warning};
+            case net::InternetVerdict::dns_failed: return {Key::HeroDnsFailed, c.danger};
+            case net::InternetVerdict::unreachable: return {Key::HeroUnreachable, c.danger};
+            case net::InternetVerdict::no_address: return {Key::HeroNoAddress, c.warning};
+            case net::InternetVerdict::not_run: break;
+        }
+        const auto reach = reach_of(*active);
+        if (reach == net::Reachability::internet) return {Key::InternetReported, c.success};
+        if (reach == net::Reachability::portal) return {Key::PortalReported, c.warning};
+        if (reach == net::Reachability::local_only) return {Key::LocalOnlyReported, c.warning};
+        return {Key::Connected, c.info};
+    }
+    std::string keep_caption() const {
+        if (!view.keep) return {};
+        const auto wait = std::max<long long>(0, std::chrono::duration_cast<std::chrono::seconds>(view.keep_next - net::Clock::now()).count());
+        switch (view.keep_action) {
+        case net::KeepAction::wait_windows: return tr(Key::KeepWaitWindows);
+        case net::KeepAction::reconnect: return tr(Key::KeepReconnecting);
+        case net::KeepAction::backoff: return format(tr(Key::KeepBackoff), view.keep_failures, wait);
+        case net::KeepAction::reassociate: return tr(Key::KeepReassociate);
+        case net::KeepAction::portal: return tr(Key::KeepPortal);
+        case net::KeepAction::other_network: case net::KeepAction::none: break;
+        }
+        return format(tr(Key::KeepActive), net::display_ssid(view.keep->ssid).c_str(), view.keep_reconnections);
+    }
+    void status_hero(Worker& worker) {
+        const auto& c = colors();
+        if (!w::begin_card(c, "hero")) { w::end_card(); return; }
         const auto* active = active_wifi();
         const bool any_wifi = std::any_of(view.hardware.interfaces.begin(), view.hardware.interfaces.end(), [](const auto& i) { return i.wireless; });
-        // Header: caption on the left, age + refresh on the right.
-        ImGui::AlignTextToFramePadding();
-        w::caption(c, tr(Key::CurrentConnection), false);
+        const auto state = hero_state(active);
+        // Headline: status disc, state, network name; actions on the right.
+        const float line = ImGui::GetTextLineHeight() * type::title + ImGui::GetTextLineHeight() * type::caption + w::px(4);
+        const auto row = ImGui::GetCursorScreenPos();
+        w::status_dot(state.tone, line);
+        ImGui::SameLine(0, w::px(space::md));
+        ImGui::BeginGroup();
+        w::sized(type::caption, tr(state.label), &state.tone.strong, false);
+        const auto headline = active ? net::display_ssid(active->ssid) : view.keep ? net::display_ssid(view.keep->ssid) :
+            std::string(tr(any_wifi || view.hardware.interfaces.empty() ? Key::HeroPickNetwork : Key::NoWifiAdapter));
+        w::sized(type::title, headline, &c.text, false);
+        ImGui::EndGroup();
         {
-            const auto age = view.inspected_at != net::Clock::time_point{} ? age_text(view.inspected_at, Key::UpdatedSeconds, Key::UpdatedMinutes) : std::string{};
-            ImGui::PushFont(nullptr, w::body_size() * type::caption);
-            const float age_w = age.empty() ? 0 : ImGui::CalcTextSize(age.c_str()).x + w::px(space::sm);
-            ImGui::PopFont();
+            const float test_w = ImGui::CalcTextSize(tr(Key::TestInternet)).x + w::px(space::lg) * 2;
             const float refresh_w = ImGui::CalcTextSize(tr(Key::Refresh)).x + w::px(space::lg) * 2;
-            ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - age_w - refresh_w));
-            if (!age.empty()) { ImGui::AlignTextToFramePadding(); w::caption(c, age, false); ImGui::SameLine(0, w::px(space::sm)); }
+            const float right = ImGui::GetWindowContentRegionMax().x - test_w - refresh_w - w::px(space::sm);
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + w::px(space::md), right));
+            ImGui::SetCursorScreenPos({ImGui::GetCursorScreenPos().x, row.y + (line - ImGui::GetFrameHeight()) * 0.5f});
             ImGui::BeginDisabled(worker.busy());
             if (w::button(c, tr(Key::Refresh), w::Kind::ghost)) worker.inspect();
+            ImGui::SameLine(0, w::px(space::sm));
+            ImGui::BeginDisabled(!active || view.checking);
+            if (w::button(c, (std::string(tr(view.checking ? Key::Testing : Key::TestInternet)) + "###test").c_str(), w::Kind::secondary)) worker.check_now();
+            ImGui::EndDisabled();
             ImGui::EndDisabled();
         }
-        if (!active) {
-            w::title(c, tr(Key::NotConnected));
-            w::caption(c, tr(any_wifi || view.hardware.interfaces.empty() ? Key::NotConnectedHint : Key::NoWifiAdapter));
-            w::end_card();
-            return;
+        ImGui::SetCursorScreenPos({row.x, row.y + line});
+        ImGui::Dummy({0, 0});
+        // Context line: band, channel, adapter, age.
+        std::string context;
+        if (active) {
+            for (const auto& b : view.discovery.bss) if (b.bssid == active->bssid && b.interface_id == active->id) { context = band_label(b.mhz); break; }
+            if (active->channel && *active->channel) context += (context.empty() ? std::string() : " · ") + format(tr(Key::ChannelShort), *active->channel);
+            const auto& adapter = active->description.empty() ? active->name : active->description;
+            if (!adapter.empty()) context += (context.empty() ? std::string() : " · ") + adapter;
         }
-        // Network name with the Windows Internet report beside it.
-        w::title(c, net::display_ssid(active->ssid));
-        const auto reach = reach_of(*active);
-        const auto tone = !reach ? c.neutral : *reach == net::Reachability::internet ? c.success :
-            *reach == net::Reachability::portal || *reach == net::Reachability::local_only ? c.warning : c.neutral;
-        const auto label = !reach ? Key::ReachUnknown : *reach == net::Reachability::internet ? Key::InternetReported :
-            *reach == net::Reachability::portal ? Key::PortalReported : *reach == net::Reachability::local_only ? Key::LocalOnlyReported : Key::ReachUnknown;
-        w::badge(tone, tr(label));
+        if (view.inspected_at != net::Clock::time_point{}) context += (context.empty() ? std::string() : " · ") + age_text(view.inspected_at, Key::UpdatedSeconds, Key::UpdatedMinutes);
         w::gap(space::xs);
-        std::string band;
-        for (const auto& b : view.discovery.bss) if (b.bssid == active->bssid && b.interface_id == active->id) { band = band_label(b.mhz); break; }
-        // Channel numbers overlap between 2.4 GHz and 6 GHz: without the scanned frequency, show the channel only.
-        const bool band_known = !band.empty();
-        if (active->channel && *active->channel) band += (band.empty() ? "" : " · ") + std::to_string(*active->channel);
-        // Two label/value pairs per row when there is room, one otherwise.
-        const bool grid = ImGui::GetContentRegionAvail().x >= w::px(440);
-        const int columns = grid ? 4 : 2;
-        if (ImGui::BeginTable("current-fields", columns, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
-            for (int col = 0; col < columns; ++col)
-                ImGui::TableSetupColumn("##c", col % 2 ? ImGuiTableColumnFlags_WidthStretch : ImGuiTableColumnFlags_WidthFixed, col % 2 ? 1.f : w::px(grid ? 92 : 120));
-            int cell{};
-            const auto put = [&](const char* name, const std::function<void()>& value) {
-                if (cell % columns == 0) ImGui::TableNextRow();
-                ImGui::TableNextColumn(); w::colored(c.muted, name, false);
-                ImGui::TableNextColumn(); value();
-                cell += 2;
-            };
-            if (active->rssi) put(tr(Key::SignalLabel), [&] { w::signal_bars(c, *active->rssi); ImGui::SameLine(); ImGui::Text("%d dBm", *active->rssi); });
-            if (!band.empty()) put(tr(band_known ? Key::BandChannel : Key::ChannelLabel), [&] { text(band); });
-            put(tr(Key::Ipv4), [&] { text(active->address.empty() ? tr(Key::Unknown) : active->address); });
-            put(tr(Key::Gateway), [&] { text(active->gateway.empty() ? tr(Key::Unknown) : active->gateway); });
-            ImGui::EndTable();
+        w::caption(c, context);
+        if (active) {
+            w::gap(space::sm);
+            const auto* chk = view.check ? &*view.check : nullptr;
+            const float avail = ImGui::GetContentRegionAvail().x;
+            const int columns = avail >= w::px(760) ? 6 : avail >= w::px(420) ? 3 : 2;
+            if (ImGui::BeginTable("tiles", columns, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_NoPadOuterX)) {
+                const auto latency_color = [&](std::optional<double> v) -> const ImVec4* {
+                    if (!v) return nullptr;
+                    return *v < 80 ? &c.success.strong : *v < 250 ? &c.warning.strong : &c.danger.strong;
+                };
+                const auto tile = [&](Key label, std::string value, const char* unit, const ImVec4* col = nullptr) {
+                    ImGui::TableNextColumn();
+                    w::stat(c, tr(label), value, unit ? unit : "", col);
+                };
+                const auto rtt = chk ? chk->rtt_ms : std::nullopt;
+                tile(Key::TileLatency, ms_text(rtt), rtt ? "ms" : nullptr, latency_color(rtt));
+                tile(Key::TileJitter, ms_text(chk ? chk->jitter_ms : std::nullopt), chk && chk->jitter_ms ? "ms" : nullptr);
+                tile(Key::TileGateway, ms_text(chk ? chk->gateway_ms : std::nullopt), chk && chk->gateway_ms ? "ms" : nullptr);
+                tile(Key::TileDns, ms_text(chk ? chk->dns_ms : std::nullopt), chk && chk->dns_ms ? "ms" : nullptr);
+                const auto signal_col = !active->rssi ? nullptr : *active->rssi >= -65 ? &c.success.strong : *active->rssi >= -75 ? &c.warning.strong : &c.danger.strong;
+                tile(Key::SignalLabel, active->rssi ? std::to_string(*active->rssi) : std::string("—"), active->rssi ? "dBm" : nullptr, signal_col);
+                tile(Key::Ipv4, active->address.empty() ? std::string("—") : active->address, nullptr);
+                ImGui::EndTable();
+            }
+            w::gap(space::xs);
+            if (chk && chk->at != net::Clock::time_point{})
+                w::caption(c, format(tr(Key::CheckSource), age_text(chk->at, Key::AgoSeconds, Key::AgoMinutes).c_str(), chk->rtt_replies, chk->rtt_attempts));
+            else w::caption(c, tr(Key::CheckNever));
+            const bool portal = state.label == Key::PortalReported;
+            if (portal) { w::gap(space::sm); if (w::button(c, tr(Key::OpenSignIn), w::Kind::primary)) open_sign_in(); }
         }
-        w::caption(c, active->description.empty() ? active->name : active->description, false);
+        // Behaviour switches.
+        w::gap(space::md);
+        ImGui::PushStyleColor(ImGuiCol_Separator, c.line); ImGui::Separator(); ImGui::PopStyleColor();
+        w::gap(space::sm);
+        bool keep_on = view.keep.has_value();
+        ImGui::BeginDisabled(!active && !keep_on);
+        if (w::toggle(c, "keep", tr(Key::KeepConnected), &keep_on)) {
+            if (keep_on && active) {
+                net::KeepTarget target{active->id, active->ssid, active->profile, {}};
+                for (const auto& b : view.discovery.bss) if (b.bssid == active->bssid) { target.security = b.security; break; }
+                worker.set_keep(target);
+                view.keep = target; // immediate feedback until the next snapshot
+            } else { worker.set_keep(std::nullopt); view.keep.reset(); }
+        }
+        ImGui::EndDisabled();
+        w::caption(c, view.keep ? keep_caption() : std::string(tr(Key::KeepHint)));
         w::gap(space::xs);
-        if (consent_box("##watch", tr(Key::WatchLink), &watch_link)) worker.set_watch(watch_link);
+        if (w::toggle(c, "watch", tr(Key::WatchLink), &watch_link)) worker.set_watch(watch_link);
         w::end_card();
     }
     void roam_card(Worker& worker) {
@@ -873,6 +1110,7 @@ struct Screen {
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, selected ? c.accent_soft : c.raised);
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, c.accent_soft);
         if (ImGui::Selectable("##network", selected, ImGuiSelectableFlags_AllowOverlap, {width, row_h})) {
+            if (selected_network != n.key) wipe_key();
             selected_network = n.key;
             start_bssid.clear(); start_interface.clear();
         }
@@ -886,13 +1124,13 @@ struct Screen {
         w::text(n.label);
         ImGui::PopStyleColor();
         ImGui::SetCursorScreenPos({origin.x + pad + w::px(28), origin.y + pad + ImGui::GetTextLineHeight() + w::px(2)});
-        std::string sub = tr(n.secured ? Key::Secured : Key::OpenNetwork);
+        std::string sub = n.auth != net::WifiAuth::unknown ? tr(auth_key(n.auth)) : tr(n.secured ? Key::Secured : Key::OpenNetwork);
         for (unsigned bit = 1; bit <= 4; bit <<= 1) if (n.bands & bit) sub += std::string(" · ") + band_label(bit == 1 ? 2412 : bit == 2 ? 5180 : 5955);
         sub += " · ";
         sub += n.access_points == 1 ? std::string(tr(Key::OneAccessPoint)) : format(tr(Key::AccessPointsCount), static_cast<unsigned>(n.access_points));
         w::caption(c, sub, false);
         // Status badge, right aligned.
-        const auto badge_key = n.connected ? Key::Connected : n.saved ? Key::Saved : Key::NotSaved;
+        const auto badge_key = n.connected ? Key::Connected : n.saved ? Key::Saved : net::can_create_profile(n.auth) ? Key::NewNetwork : Key::NotSaved;
         const auto badge_tone = n.connected ? c.success : n.saved ? Tone{c.accent_text, c.accent_soft} : c.neutral;
         ImGui::PushFont(nullptr, w::body_size() * type::caption);
         const float bw = ImGui::CalcTextSize(tr(badge_key)).x + w::px(16);
@@ -942,20 +1180,98 @@ struct Screen {
         if (!networks.empty() && !shown) w::caption(c, tr(Key::NoFilterMatch));
         w::end_card();
     }
+    // Strategists: software "virtual clients" that each rank the access points of the chosen network
+    // (memory, signal/band, channel density, session evidence). None associates; the real adapter
+    // then tries the merged plan in order. This shows that plan before anything is changed.
+    void strategist_plan(const Network& n, const net::Bss& start, const net::NetworkRecord* record) {
+        const auto& c = colors();
+        net::WifiPolicy policy{net::wifi_default_attempts, view.scan_at, view.wifi_history};
+        if (record) policy.memory = *record;
+        policy.sweep = assisted_sweep;
+        const auto plan = net::wifi_plan(start, view.discovery, view.hardware, net::WifiMode::assisted, policy);
+        std::size_t evaluated{};
+        for (const auto m : n.members) if (!view.discovery.bss[m].profile.empty() || net::can_create_profile(view.discovery.bss[m].auth)) ++evaluated;
+        w::section(c, format(tr(Key::PlanTitle), static_cast<unsigned>(evaluated), static_cast<unsigned>(plan.size())));
+        if (plan.empty()) { w::caption(c, tr(Key::PlanEmpty)); return; }
+        if (ImGui::BeginTable("plan", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_RowBg)) {
+            unsigned rank{};
+            for (const auto& b : plan) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::TextColored(c.accent_text, "%u", ++rank);
+                ImGui::TableNextColumn(); w::signal_bars(c, b.rssi); ImGui::SameLine(); ImGui::TextColored(c.muted, "%d dBm", b.rssi);
+                ImGui::TableNextColumn(); ImGui::TextColored(c.muted, "%s · %u", band_label(b.mhz).c_str(), b.channel);
+                ImGui::TableNextColumn();
+                const bool known = record && net::record_trusts(*record, b.bssid);
+                const auto density = net::channel_density(view.discovery, b);
+                const Key why = known ? Key::WifiReasonKnownGood : rank == 1 ? Key::PlanFirst :
+                    b.mhz >= 4900 && b.rssi >= -72 ? Key::PlanWideBand : density <= 1 ? Key::WifiReasonLessCongested : Key::WifiReasonSignal;
+                w::caption(c, tr(why), false);
+            }
+            ImGui::EndTable();
+        }
+    }
     void selection_card(Worker& worker, const Network& n, bool fresh) {
         const auto& c = colors();
         if (!w::begin_card(c, "selection")) { w::end_card(); return; }
         w::caption(c, tr(Key::WifiNetwork), false);
         w::title(c, n.label);
         const net::NetworkRecord* record = net::find_record(view.networks, n.ssid, n.security);
+        if (n.auth != net::WifiAuth::unknown) { w::badge(c.neutral, tr(auth_key(n.auth))); ImGui::SameLine(); }
+        if (record && record->successes > 0) { w::badge(c.success, tr(Key::KnownNetwork)); ImGui::SameLine(); }
+        if (record && record->portal_seen) { w::badge(c.warning, tr(Key::PortalExpected)); ImGui::SameLine(); }
         if (record && (record->successes > 0 || record->portal_seen)) {
-            if (record->successes > 0) { w::badge(c.success, tr(Key::KnownNetwork)); ImGui::SameLine(); }
-            if (record->portal_seen) { w::badge(c.warning, tr(Key::PortalExpected)); ImGui::SameLine(); }
             ImGui::BeginDisabled(worker.busy());
             if (w::button(c, tr(Key::ForgetNetwork), w::Kind::link)) worker.forget_network(n.ssid, n.security);
             ImGui::EndDisabled();
+        } else ImGui::NewLine();
+        const auto ready_in = std::chrono::duration_cast<std::chrono::seconds>(view.wifi_ready - net::Clock::now()).count();
+        const auto wait_note = [&] {
+            if (ready_in > 0 && !worker.busy()) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); w::caption(c, format(tr(Key::AvailableIn), static_cast<int>(ready_in)), false); }
+        };
+        if (!fresh) { w::gap(space::sm); w::banner(c.warning, c, tr(Key::ScanExpiredRefreshBeforeConnecting), tr(Key::StaleBody)); }
+        if (!n.saved) {
+            // Strongest access point of the network for the first connection.
+            const net::Bss* first{};
+            for (const auto m : n.members) if (view.discovery.bss[m].infrastructure) { first = &view.discovery.bss[m]; break; }
+            w::gap(space::sm);
+            if (!net::can_create_profile(n.auth) || !first) {
+                w::banner(c.warning, c, tr(Key::NotSaved), tr(n.auth == net::WifiAuth::enterprise ? Key::EnterpriseBody : Key::NotSavedBody));
+                w::gap(space::sm);
+                if (w::button(c, tr(Key::WifiSettings), w::Kind::primary)) open_windows_wifi();
+                if (wifi_settings_failed) w::caption(c, tr(Key::WifiSettingsFailed));
+                w::end_card();
+                return;
+            }
+            w::caption(c, tr(net::needs_key(n.auth) ? Key::JoinNewBody : Key::JoinOpenBody));
+            w::gap(space::sm);
+            auto problem = net::KeyProblem::none;
+            if (net::needs_key(n.auth)) {
+                w::section(c, tr(Key::PasswordLabel));
+                ImGui::SetNextItemWidth(std::min(w::px(360), ImGui::GetContentRegionAvail().x - w::px(110)));
+                ImGui::InputText("##key", key_buffer.data(), key_buffer.size(), show_key ? 0 : ImGuiInputTextFlags_Password);
+                ImGui::SameLine();
+                if (w::button(c, tr(show_key ? Key::HideKey : Key::ShowKey), w::Kind::ghost)) show_key = !show_key;
+                problem = net::check_key(n.auth, std::string_view(key_buffer.data()));
+                if (problem != net::KeyProblem::none && key_buffer[0])
+                    w::caption(c, tr(problem == net::KeyProblem::too_short ? Key::KeyTooShort : problem == net::KeyProblem::too_long ? Key::KeyTooLong : Key::KeyInvalid));
+            }
+            if (n.auth == net::WifiAuth::open) { w::gap(space::xs); w::banner(c.info, c, tr(Key::OpenWarning)); }
+            w::gap(space::xs);
+            w::toggle(c, "autoconnect", tr(Key::AutoConnect), &auto_connect);
+            w::gap(space::sm);
+            const bool can = fresh && !worker.busy() && ready_in <= 0 && problem == net::KeyProblem::none;
+            ImGui::BeginDisabled(!can);
+            if (w::button(c, (std::string(tr(Key::ConnectAction)) + "###join").c_str(), w::Kind::primary)) {
+                worker.join_new(*first, std::string(key_buffer.data()), auto_connect);
+                wipe_key();
+            }
+            ImGui::EndDisabled();
+            wait_note();
+            w::caption(c, tr(Key::KeyPrivacy));
+            w::end_card();
+            return;
         }
-        // Normal mode: the strongest saved row (Windows still picks the BSSID). Assisted: chosen start AP.
+        // Saved network. Normal target: the strongest saved row (Windows still picks the BSSID).
         const net::Bss* normal_target{};
         for (const auto m : n.members) if (!view.discovery.bss[m].profile.empty()) { normal_target = &view.discovery.bss[m]; break; }
         std::vector<net::Bss> members;
@@ -969,40 +1285,41 @@ struct Screen {
         }
         const auto* active = active_wifi();
         const bool here = active && n.connected && normal_target && active->profile == normal_target->profile;
-        const auto ready_in = std::chrono::duration_cast<std::chrono::seconds>(view.wifi_ready - net::Clock::now()).count();
-        if (!n.saved) {
-            w::gap(space::sm);
-            w::banner(c.warning, c, tr(Key::NotSaved), tr(Key::NotSavedBody));
-            w::gap(space::sm);
-            if (w::button(c, tr(Key::WifiSettings), w::Kind::primary)) open_windows_wifi();
-        } else {
-            if (here) { w::gap(space::xs); w::badge(c.success, tr(Key::AlreadyHere)); }
-            if (!fresh) { w::gap(space::sm); w::banner(c.warning, c, tr(Key::ScanExpiredRefreshBeforeConnecting), tr(Key::StaleBody)); }
-            const bool can = fresh && !worker.busy() && ready_in <= 0 && normal_target;
-            w::gap(space::md);
-            // Option 1: normal.
+        if (here) { w::gap(space::xs); w::badge(c.success, tr(Key::AlreadyHere)); }
+        const bool can = fresh && !worker.busy() && ready_in <= 0 && normal_target;
+        // Primary path: smart (assisted) connection driven by the strategists' plan.
+        w::gap(space::sm);
+        w::caption(c, tr(Key::SmartDesc));
+        if (assisted_target) strategist_plan(n, *assisted_target, record);
+        w::gap(space::xs);
+        w::toggle(c, "sweep", tr(Key::AssistSweep), &assisted_sweep);
+        w::gap(space::sm);
+        ImGui::BeginDisabled(!can || !assisted_target);
+        if (w::button(c, (std::string(tr(Key::ConnectAction)) + "###assist").c_str(), w::Kind::primary)) start_wifi(worker, *assisted_target, net::WifiMode::assisted, assisted_sweep);
+        ImGui::EndDisabled();
+        wait_note();
+        // Advanced: Windows' own choice, or an explicit starting access point.
+        w::gap(space::sm);
+        ImGui::PushStyleColor(ImGuiCol_Header, c.surface); ImGui::PushStyleColor(ImGuiCol_HeaderHovered, c.raised);
+        const bool advanced = ImGui::CollapsingHeader(tr(Key::AdvancedOptions));
+        ImGui::PopStyleColor(2);
+        if (advanced) {
             w::heading(c, tr(Key::WifiNormal));
             w::caption(c, tr(Key::NormalDesc));
             ImGui::BeginDisabled(!can);
-            if (w::button(c, (std::string(tr(Key::WifiNormal)) + "###normal").c_str(), w::Kind::primary)) start_wifi(worker, *normal_target, net::WifiMode::normal);
+            if (w::button(c, (std::string(tr(Key::WifiNormal)) + "###normal").c_str(), w::Kind::secondary)) start_wifi(worker, *normal_target, net::WifiMode::normal);
             ImGui::EndDisabled();
             w::gap(space::md);
-            ImGui::Separator();
-            w::gap(space::sm);
-            // Option 2: assisted, with an explicit starting access point.
-            w::heading(c, tr(Key::WifiAssist));
-            w::caption(c, tr(Key::AssistDesc));
             w::section(c, tr(Key::StartAccessPoint));
             const bool many_adapters = std::count_if(view.hardware.interfaces.begin(), view.hardware.interfaces.end(), [](const auto& i) { return i.wireless; }) > 1;
             if (ImGui::BeginTable("aps", many_adapters ? 4 : 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_RowBg)) {
                 unsigned rows{};
                 for (const auto m : n.members) {
                     const auto& b = view.discovery.bss[m];
-                    if (b.profile.empty() || ++rows > 6) continue;
+                    if (b.profile.empty() || ++rows > 8) continue;
                     ImGui::TableNextRow(); ImGui::TableNextColumn();
                     ImGui::PushID(static_cast<int>(m));
-                    const bool chosen = assisted_target == &b;
-                    if (ImGui::RadioButton("##ap", chosen)) { start_bssid = b.bssid; start_interface = b.interface_id; }
+                    if (ImGui::RadioButton("##ap", assisted_target == &b)) { start_bssid = b.bssid; start_interface = b.interface_id; }
                     ImGui::SameLine(); ImGui::PushFont(nullptr, w::body_size() * 0.95f); text(b.bssid); ImGui::PopFont();
                     if (&b == recommended_bss) { ImGui::SameLine(); w::badge({c.accent_text, c.accent_soft}, tr(Key::Recommended)); }
                     ImGui::TableNextColumn(); w::signal_bars(c, b.rssi); ImGui::SameLine(); ImGui::TextColored(c.muted, "%d dBm", b.rssi);
@@ -1018,13 +1335,6 @@ struct Screen {
             }
             if (recommended) w::caption(c, tr(recommended->reason == net::StartReason::known_good ? Key::StartKnownGood :
                 recommended->reason == net::StartReason::wider_band ? Key::StartWiderBand : Key::StartStrongest));
-            w::gap(space::xs);
-            consent_box("##sweep", tr(Key::AssistSweep), &assisted_sweep);
-            w::gap(space::xs);
-            ImGui::BeginDisabled(!can || !assisted_target);
-            if (w::button(c, (std::string(tr(Key::WifiAssist)) + "###assist").c_str(), w::Kind::secondary)) start_wifi(worker, *assisted_target, net::WifiMode::assisted, assisted_sweep);
-            ImGui::EndDisabled();
-            if (ready_in > 0 && !worker.busy()) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); w::caption(c, format(tr(Key::AvailableIn), static_cast<int>(ready_in)), false); }
         }
         w::end_card();
     }
@@ -1088,6 +1398,11 @@ struct Screen {
         case net::WifiStatus::invalid: w::banner(c.warning, c, tr(Key::ResultInvalidTitle), tr(Key::WifiCannotStart)); break;
         }
         if (r.restored) { w::gap(space::xs); w::caption(c, tr(Key::RestoredNote)); }
+        if (r.profile_removed) { w::gap(space::xs); w::caption(c, tr(Key::ProfileRemovedNote)); }
+        else if (r.profile_created && r.link) { w::gap(space::xs); w::caption(c, tr(Key::ProfileKeptNote)); }
+        if (r.check && r.check->verdict == net::InternetVerdict::internet && r.check->rtt_ms) {
+            w::gap(space::xs); w::caption(c, format(tr(Key::ResultVerified), *r.check->rtt_ms));
+        }
         if (last && last->error && !last->error->os_message.empty()) {
             w::gap(space::xs);
             if (w::begin_fields("os", 150)) { w::field(c, tr(Key::WindowsMessage), last->error->os_message); w::end_fields(); }
@@ -1153,13 +1468,14 @@ struct Screen {
         const auto networks = group_networks(view);
         const Network* chosen{};
         for (const auto& n : networks) if (n.key == selected_network) chosen = &n;
+        // The status hero spans the page: state, quality and behaviour switches first.
+        status_hero(worker);
+        w::gap(space::lg);
+        if (view.roam) { roam_card(worker); w::gap(space::md); }
         const float avail = ImGui::GetContentRegionAvail().x;
         const bool two_columns = avail >= w::px(860);
-        const float left_w = two_columns ? std::floor(avail * 0.56f) : avail;
+        const float left_w = two_columns ? std::floor(avail * 0.48f) : avail;
         const auto side = [&] {
-            current_connection_card(worker);
-            w::gap(space::md);
-            if (view.roam) { roam_card(worker); w::gap(space::md); }
             if (view.wifi_progress) { progress_card(worker); w::gap(space::md); }
             else if (view.wifi) { result_card(worker, *view.wifi, chosen, fresh); w::gap(space::md); }
             if (chosen) selection_card(worker, *chosen, fresh);
@@ -1167,20 +1483,17 @@ struct Screen {
         };
         if (two_columns) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4{0, 0, 0, 0});
-            ImGui::BeginChild("connect-left", {left_w, 0}, ImGuiChildFlags_None);
+            ImGui::BeginChild("connect-left", {left_w, 0}, ImGuiChildFlags_AutoResizeY);
             ImGui::PopStyleColor();
             networks_card(worker, networks, fresh);
             ImGui::EndChild();
             ImGui::SameLine(0, w::px(space::lg));
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4{0, 0, 0, 0});
-            ImGui::BeginChild("connect-right", {0, 0}, ImGuiChildFlags_None);
+            ImGui::BeginChild("connect-right", {0, 0}, ImGuiChildFlags_AutoResizeY);
             ImGui::PopStyleColor();
             side();
             ImGui::EndChild();
         } else {
-            current_connection_card(worker);
-            w::gap(space::md);
-            if (view.roam) { roam_card(worker); w::gap(space::md); }
             if (view.wifi_progress) { progress_card(worker); w::gap(space::md); }
             else if (view.wifi) { result_card(worker, *view.wifi, chosen, fresh); w::gap(space::md); }
             networks_card(worker, networks, fresh);
@@ -1850,16 +2163,18 @@ View fixture_view(int state) {
     v.inspected_at = now - 4s;
     v.reach = {{wifi.id, state == 4 ? net::Reachability::portal : net::Reachability::internet}};
     if (state != 0) {
-        const auto add = [&](std::string ssid, std::string bssid, int rssi, unsigned mhz, unsigned ch, bool secured, std::string profile) {
+        const auto add = [&](std::string ssid, std::string bssid, int rssi, unsigned mhz, unsigned ch, bool secured, std::string profile,
+                             net::WifiAuth auth = net::WifiAuth::wpa2_personal) {
             v.discovery.bss.push_back({wifi.id, std::move(ssid), std::move(bssid), secured ? "Privacy bit set (suite unverified)" : "No privacy bit",
-                std::move(profile), rssi, mhz, ch});
+                std::move(profile), rssi, mhz, ch, true, secured ? auth : net::WifiAuth::open});
         };
         add("Campus", "02:00:00:00:00:a1", -61, 5220, 44, true, "Campus");
         add("Campus", "02:00:00:00:00:a2", -67, 5500, 100, true, "Campus");
         add("Campus", "02:00:00:00:00:a3", -74, 2437, 6, true, "Campus");
         add("Biblioth\\xc3\\xa8que", "02:00:00:00:00:b1", -58, 5180, 36, true, "Biblioth\xC3\xA8que");
         add("Caf\\xc3\\xa9 \\xc3\\x89tudiant", "02:00:00:00:00:c1", -70, 2462, 11, false, "");
-        add("Lab-Recherche", "02:00:00:00:00:d1", -82, 5745, 149, true, "");
+        add("Lab-Recherche", "02:00:00:00:00:d1", -64, 5745, 149, true, "");
+        add("eduroam", "02:00:00:00:00:f1", -69, 5260, 52, true, "", net::WifiAuth::enterprise);
         add("", "02:00:00:00:00:e1", -88, 2412, 1, true, "");
         v.scan_at = now - 25s;
         net::NetworkRecord rec; rec.ssid = "Campus"; rec.security = "Privacy bit set (suite unverified)";
@@ -1867,9 +2182,25 @@ View fixture_view(int state) {
         if (state == 4) rec.portal_seen = true;
         v.networks.push_back(rec);
         if (state == 7) v.roam = net::RoamSuggestion{v.discovery.bss[0], -74, -61};
+        net::InternetCheck chk; chk.rtt_attempts = chk.rtt_replies = 4;
+        if (state != 4) {
+            chk.verdict = net::InternetVerdict::internet; chk.rtt_ms = 38; chk.jitter_ms = 6; chk.gateway_ms = 3; chk.dns_ms = 21; chk.at = now - 12s;
+        } else {
+            chk.verdict = net::InternetVerdict::portal; chk.gateway_ms = 4; chk.dns_ms = 30; chk.rtt_ms = 45; chk.at = now - 6s;
+            chk.portal_url = "http://portal.example/login";
+        }
+        v.check = chk;
+        if (state == 9) {
+            v.keep = net::KeepTarget{wifi.id, "Campus", "Campus", "Privacy bit set (suite unverified)"};
+            v.keep_reconnections = 2;
+        }
+    }
+    if (state == 9) { // link just lost, automatic reconnection backing off
+        v.hardware.interfaces[0].associated = false; v.hardware.interfaces[0].wlan_idle = true;
+        v.keep_action = net::KeepAction::backoff; v.keep_failures = 1; v.keep_next = now + 17s; v.check.reset();
     }
     if (state == 2) v.wifi_progress = net::WifiProgress{net::WifiStage::obtaining_address, 1, 3, "02:00:00:00:00:a1"}, v.wifi_mode = net::WifiMode::assisted;
-    if (state >= 3 && state != 7) {
+    if (state >= 3 && state <= 6) {
         net::WifiResult r;
         net::WifiAttempt a{v.discovery.bss[0], {}, {}, net::WifiReason::selected};
         a.timing.association = 1840ms; a.timing.usable = 6420ms;
@@ -1936,7 +2267,7 @@ int run(bool smoke, bool graphics) {
         v.scan_at = v.inspected_at = net::Clock::now();
         live_view = std::move(v);
     }
-    const unsigned fixtures = 8 + (live ? 1u : 0u);
+    const unsigned fixtures = 10 + (live ? 1u : 0u);
     const auto per_test = panels + fixtures;
     constexpr unsigned repeats = 3; // auto-sized cards settle after the first frame of new content
     const auto total_frames = 4 * per_test * repeats;
@@ -1995,12 +2326,12 @@ int run(bool smoke, bool graphics) {
             else {
                 fixture_state = static_cast<int>(index - panels);
                 screen.page = Page::connect;
-                if (fixture_state == 8 && live_view) {
+                if (fixture_state == 10 && live_view) {
                     screen.fixture = false; screen.view = *live_view; screen.selected_network.clear();
                     for (const auto& n : group_networks(screen.view)) if (n.saved) { screen.selected_network = n.key; break; }
                 } else {
                     screen.fixture = true; screen.view = fixture_view(fixture_state);
-                    screen.selected_network = fixture_state == 0 ? std::string{} : "Campus\nPrivacy bit set (suite unverified)";
+                    screen.selected_network = fixture_state == 0 ? std::string{} : fixture_state == 8 ? "Lab-Recherche\nPrivacy bit set (suite unverified)" : "Campus\nPrivacy bit set (suite unverified)";
                 }
             }
         } else {
@@ -2028,7 +2359,7 @@ int run(bool smoke, bool graphics) {
         ImGui::PopFont();
         std::string screenshot;
         if (capture_dir && last_repeat) screenshot = std::string(capture_dir) + '/' + capture_codes[test] + '-' +
-            (fixture_state == 8 ? std::string("connect-live") : fixture_state >= 0 ? "connect-" + std::to_string(fixture_state) : "page-" + std::to_string(static_cast<unsigned>(screen.page))) + ".bmp";
+            (fixture_state == 10 ? std::string("connect-live") : fixture_state >= 0 ? "connect-" + std::to_string(fixture_state) : "page-" + std::to_string(static_cast<unsigned>(screen.page))) + ".bmp";
         if (!display.draw(screenshot.empty() ? nullptr : screenshot.c_str())) {
             if (smoke || !display.gpu) { SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Rendering failed: %s", SDL_GetError()); return 1; }
             display.shutdown(); display.warning = english(Key::VulkanRenderingFailedUsingSdl);

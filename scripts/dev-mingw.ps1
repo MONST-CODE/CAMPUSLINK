@@ -46,7 +46,7 @@ $common = @('-std=c++20', '-DUNICODE', '-D_UNICODE', '-DWINVER=0x0A00', '-D_WIN3
     "-DCAMPUSLINK_VERSION=$version", "-DCAMPUSLINK_BUILD=$revision", '-I', (Join-Path $root 'include'),
     '-isystem', $imgui, '-isystem', (Join-Path $imgui 'backends')) + $opt
 $strict = @('-Wall', '-Wextra', '-Wpedantic', '-Werror')
-$core = @('src\simulation\lab.cpp', 'src\network\diagnostics.cpp', 'src\network\dns.cpp', 'src\performance\score.cpp', 'src\performance\path_lab.cpp')
+$core = @('src\simulation\lab.cpp', 'src\network\diagnostics.cpp', 'src\network\dns.cpp', 'src\network\connectivity.cpp','src\performance\score.cpp', 'src\performance\path_lab.cpp')
 $app = @('src\main.cpp', 'src\ui\desktop.cpp', 'src\platform\windows\native.cpp')
 $vendor = @('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp',
     'backends\imgui_impl_sdl3.cpp', 'backends\imgui_impl_sdlgpu3.cpp', 'backends\imgui_impl_sdlrenderer3.cpp')

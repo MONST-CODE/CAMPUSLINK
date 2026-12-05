@@ -23,7 +23,7 @@ expect_exit() {
     if [[ $rc != "$want" ]]; then printf 'FAIL: expected exit %d, got %d\n' "$want" "$rc" >&2; return 1; fi
 }
 cd "$root"
-core=(src/simulation/lab.cpp src/network/diagnostics.cpp src/network/dns.cpp src/performance/score.cpp src/performance/path_lab.cpp)
+core=(src/simulation/lab.cpp src/network/diagnostics.cpp src/network/dns.cpp src/network/connectivity.cpp src/performance/score.cpp src/performance/path_lab.cpp)
 vendor=(imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp backends/imgui_impl_sdl3.cpp backends/imgui_impl_sdlgpu3.cpp backends/imgui_impl_sdlrenderer3.cpp)
 for config in debug release; do
     flags=(-O0 -g)

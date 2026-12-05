@@ -492,14 +492,23 @@ WifiResult connect_wifi(Backend& backend, const Bss& selected, const Discovery& 
         const auto* linked = find(after, trial.interface_id);
         if (!failure && !stop.stop_requested() && linked && usable_link(*linked) && matches_wifi(*linked, trial, exact)) {
             report(WifiStage::checking_internet, index + 1, trial.bssid);
-            result.evidence = settle_reachability(backend, *linked, policy.budget.internet, stop);
-            if (result.evidence == Reachability::internet)
+            // CAMPUSLINK's own check first: when it is conclusive (the probe answered, or a portal
+            // intercepted it), one Windows report is enough; otherwise wait for Windows as before.
+            auto check = backend.check_internet(*linked, stop);
+            const bool conclusive = check.verdict == InternetVerdict::internet || check.verdict == InternetVerdict::portal;
+            result.evidence = conclusive ? backend.reachability(*linked) : settle_reachability(backend, *linked, policy.budget.internet, stop);
+            if (check.verdict != InternetVerdict::not_run) result.check = std::move(check);
+            const auto verdict = result.check ? result.check->verdict : InternetVerdict::not_run;
+            const auto status = verdict == InternetVerdict::portal ? WifiStatus::portal :
+                verdict == InternetVerdict::internet ? WifiStatus::internet_reported :
+                result.evidence == Reachability::portal ? WifiStatus::portal :
+                result.evidence == Reachability::internet ? WifiStatus::internet_reported : WifiStatus::local_link;
+            if (status == WifiStatus::internet_reported)
                 attempt.timing.internet_reported = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - attempted_at);
             result.attempts.push_back(std::move(attempt));
             result.link = *linked;
-            // Keep a local-only or portal link for Windows sign-in. Never try other credentials.
-            return finish(result.evidence == Reachability::internet ? WifiStatus::internet_reported :
-                          result.evidence == Reachability::portal ? WifiStatus::portal : WifiStatus::local_link);
+            // Keep a local-only or portal link for sign-in. Never try other credentials.
+            return finish(status);
         }
         if (!failure && !stop.stop_requested()) failure = Error{"validation", 0, "Expected Wi-Fi link and usable IPv4 gateway not confirmed", false,
             linked && matches_wifi(*linked, trial, exact) ? WifiFailure::ip_unconfirmed : WifiFailure::association_unconfirmed};

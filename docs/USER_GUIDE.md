@@ -23,6 +23,13 @@ L’application s’ouvre sur **Connexion Wi-Fi**.
 
 Si le réseau n’a pas de profil, **Ouvrir les paramètres Wi-Fi de Windows**, connectez-vous une première fois, puis relancez la recherche. Les identifiants, l’adresse IP et les routes restent gérés par Windows.
 
+### Nouveau en 0.6
+
+- **Panneau d’état** (en haut) : état réel du lien (*Internet vérifié*, *Identification requise*, *Pas d’Internet*…), réseau, latence Internet, gigue, passerelle, DNS, signal et IPv4. **Tester Internet** lance la vérification de CAMPUSLINK : passerelle, DNS, poignées de main TCP, et une requête vers l’adresse de test de Windows. En cas de portail captif, **Ouvrir la page d’identification** ouvre directement l’adresse du portail.
+- **Me garder connecté** : si le lien tombe, Windows a 8 s pour se reconnecter. Ensuite CAMPUSLINK se reconnecte lui-même **au même réseau**, en essayant tous ses points d’accès. Si Internet se bloque trois fois de suite, il passe à un autre point d’accès. Les délais augmentent de 10 s à 5 min. CAMPUSLINK ne bascule jamais vers un autre réseau et attend si un portail demande une identification.
+- **Réseaux non enregistrés** (ouverts, WPA2/WPA3-Personnel) : saisissez le mot de passe, puis **Se connecter**. Le mot de passe est transmis à Windows, qui le conserve ; s’il est refusé, le profil créé est supprimé. Les réseaux d’entreprise (802.1X, eduroam) se configurent une fois dans les paramètres Windows.
+- **Connexion intelligente** : avant de se connecter, CAMPUSLINK affiche le **plan des stratèges**, c’est-à-dire l’ordre d’essai des points d’accès et la raison de chaque choix. Seule votre carte Wi-Fi se connecte. L’option *Réseau saturé : essayer tous les points d’accès* est activée par défaut. La connexion normale de Windows et le choix manuel du point d’accès sont dans **Options avancées**.
+
 ### Mémoire par réseau (0.5)
 
 CAMPUSLINK retient **localement** ce qui a fonctionné sur chaque réseau : le point d’accès qui a réussi, si une identification a été demandée, les délais typiques. Au retour sur un réseau connu, le point d’accès de départ **Recommandé** est celui qui marchait, et le badge **Réseau connu** apparaît. Rien ne quitte votre ordinateur. **Oublier ce qui a été appris** efface la mémoire d’un réseau. Sur un réseau public encombré, cochez **Essayer tous les points d’accès de ce réseau** pour que l’assistance les parcoure tous (nombre borné) au lieu de quelques-uns.

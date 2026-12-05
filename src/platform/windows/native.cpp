@@ -84,6 +84,21 @@ unsigned channel(unsigned mhz) {
     if (mhz >= 5955 && mhz <= 7115 && (mhz - 5950) % 5 == 0) return (mhz - 5950) / 5;
     return 0;
 }
+// DOT11_AUTH_ALGORITHM / DOT11_CIPHER_ALGORITHM values from windot11.h, by number so older SDK
+// headers without the WPA3/OWE names still build.
+WifiAuth auth_of(const WLAN_AVAILABLE_NETWORK& n) {
+    const auto algo = static_cast<unsigned>(n.dot11DefaultAuthAlgorithm);
+    const auto cipher = static_cast<unsigned>(n.dot11DefaultCipherAlgorithm);
+    switch (algo) {
+    case 1: return cipher == 0 ? WifiAuth::open : WifiAuth::legacy;   // 802.11 open; WEP if a cipher is set
+    case 2: case 3: case 4: case 5: return WifiAuth::legacy;           // shared key, WPA1
+    case 6: case 8: case 11: return WifiAuth::enterprise;              // RSNA (802.1X), WPA3-Enterprise
+    case 7: return WifiAuth::wpa2_personal;                             // RSNA-PSK
+    case 9: return WifiAuth::wpa3_personal;                             // WPA3-SAE
+    case 10: return WifiAuth::owe;                                      // Enhanced Open
+    default: return WifiAuth::unknown;
+    }
+}
 Error fail(std::string op, DWORD code) {
     return {std::move(op), code, code == ERROR_ACCESS_DENIED ? "Access denied: check Windows Wi-Fi/location permissions and policy" : "Native Windows operation failed"};
 }
@@ -403,6 +418,49 @@ std::optional<std::pair<double,double>> transfer(const Interface& i, const Scope
     const auto rate = [&](auto duration) { return bytes * 8. / (1e6 * std::max(1e-6, std::chrono::duration<double>(duration).count())); };
     return std::pair{rate(uploaded - start), rate(downloaded - uploaded)};
 }
+// ---- Internet check helpers (bound to one adapter's address, bounded in time) ----
+bool bind_to(SOCKET s, const Interface& i, sockaddr_in source) {
+    const DWORD index = htonl(i.index);
+    u_long nonblocking = 1;
+    return !(i.index && setsockopt(s, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&index), sizeof index)) &&
+        !ioctlsocket(s, FIONBIO, &nonblocking) && !bind(s, reinterpret_cast<const sockaddr*>(&source), sizeof source);
+}
+// Connect `holder` to target; returns the handshake time in ms.
+std::optional<double> tcp_open(Socket& holder, const Interface& i, sockaddr_in source, sockaddr_in target, std::chrono::milliseconds budget, std::stop_token stop) {
+    holder.value = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (holder.value == INVALID_SOCKET || !bind_to(holder.value, i, source)) return {};
+    const auto begin = Clock::now();
+    if (::connect(holder.value, reinterpret_cast<const sockaddr*>(&target), sizeof target)) {
+        if (WSAGetLastError() != WSAEWOULDBLOCK || !ready(holder.value, true, begin + budget, stop)) return {};
+        int code{}, length = sizeof code;
+        if (getsockopt(holder.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) || code) return {};
+    }
+    return std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+}
+std::optional<std::pair<IN_ADDR, double>> probe_resolve(const Interface& i, sockaddr_in source, std::stop_token stop) {
+    sockaddr_in resolver{}; resolver.sin_family = AF_INET; resolver.sin_port = htons(53);
+    if (InetPtonA(AF_INET, i.dns.c_str(), &resolver.sin_addr) != 1) return {};
+    for (unsigned attempt = 0; attempt < 2 && !stop.stop_requested(); ++attempt) {
+        const Socket connection{socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)};
+        const auto s = connection.value;
+        if (s == INVALID_SOCKET || !bind_to(s, i, source) || ::connect(s, reinterpret_cast<const sockaddr*>(&resolver), sizeof resolver)) return {};
+        const auto begin = Clock::now();
+        const auto question = dns_query(probe_host, static_cast<std::uint16_t>(begin.time_since_epoch().count() + attempt));
+        const auto bytes = static_cast<int>(question.size());
+        if (send(s, reinterpret_cast<const char*>(question.data()), bytes, 0) != bytes) continue;
+        if (!ready(s, false, begin + 1500ms, stop)) continue;
+        std::array<std::uint8_t, 512> reply{};
+        const int count = recv(s, reinterpret_cast<char*>(reply.data()), static_cast<int>(reply.size()), 0);
+        if (count <= 0) continue;
+        if (const auto a = dns_first_a(question, std::span(reply.data(), static_cast<std::size_t>(count)))) {
+            IN_ADDR address{};
+            address.S_un.S_addr = htonl((static_cast<u_long>((*a)[0]) << 24) | (static_cast<u_long>((*a)[1]) << 16) |
+                                        (static_cast<u_long>((*a)[2]) << 8) | (*a)[3]);
+            return std::pair{address, std::chrono::duration<double, std::milli>(Clock::now() - begin).count()};
+        }
+    }
+    return {};
+}
 bool settle(std::chrono::milliseconds wait, std::stop_token stop) {
     const auto until = Clock::now() + wait;
     while (!stop.stop_requested() && Clock::now() < until) std::this_thread::sleep_for(20ms);
@@ -463,10 +521,10 @@ public:
                 b.infrastructure = e.dot11BssType == dot11_BSS_type_infrastructure;
                 if (profiles) for (DWORD k = 0; k < profiles->dwNumberOfItems; ++k) {
                     const auto& p = profiles->Network[k];
-                    if (p.dot11BssType == e.dot11BssType && label(p.dot11Ssid) == b.ssid && p.strProfileName[0] &&
-                        (p.bSecurityEnabled != FALSE) == ((e.usCapabilityInformation & 0x10) != 0)) {
-                        b.profile = utf8(p.strProfileName); break;
-                    }
+                    if (p.dot11BssType != e.dot11BssType || label(p.dot11Ssid) != b.ssid ||
+                        (p.bSecurityEnabled != FALSE) != ((e.usCapabilityInformation & 0x10) != 0)) continue;
+                    if (b.auth == WifiAuth::unknown) b.auth = auth_of(p);
+                    if (p.strProfileName[0]) { b.profile = utf8(p.strProfileName); break; }
                 }
                 out.bss.push_back(std::move(b));
             }
@@ -522,7 +580,114 @@ public:
     }
     std::optional<Error> connect(const Bss& b, std::stop_token stop) override { return join(b, true, stop); }
     std::optional<Error> connect_profile(const Bss& b, std::stop_token stop) override { return join(b, false, stop); }
+    std::optional<Error> add_profile(const std::string& interface_id, const std::string& xml) override {
+        return with_interface(interface_id, "WlanSetProfile", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, xml.data(), static_cast<int>(xml.size()), nullptr, 0);
+            if (count <= 0) return fail("Profile XML", ERROR_INVALID_DATA);
+            std::wstring wide(static_cast<std::size_t>(count), L'\0');
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, xml.data(), static_cast<int>(xml.size()), wide.data(), count);
+            DWORD reason{};
+            const auto code = WlanSetProfile(h, &g, 0, wide.c_str(), nullptr, FALSE, nullptr, &reason);
+            // The wide copy holds the key: overwrite it before it is released.
+            for (auto& c : wide) { volatile wchar_t* p = &c; *p = 0; }
+            if (code == ERROR_SUCCESS) return std::nullopt;
+            auto e = fail("WlanSetProfile", code);
+            if (code == ERROR_ALREADY_EXISTS) e.detail = "Windows already has a profile with this name";
+            if (reason) { wchar_t text[512]{}; if (WlanReasonCodeToString(reason, 512, text, nullptr) == ERROR_SUCCESS) e.os_message = utf8(text); e.wlan_reason = reason; }
+            return e;
+        });
+    }
+    std::optional<Error> remove_profile(const std::string& interface_id, const std::string& profile) override {
+        return with_interface(interface_id, "WlanDeleteProfile", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            wchar_t name[WLAN_MAX_NAME_LENGTH]{};
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, profile.c_str(), -1, name, WLAN_MAX_NAME_LENGTH)) return fail("Profile UTF-8", ERROR_INVALID_DATA);
+            const auto code = WlanDeleteProfile(h, &g, name, nullptr);
+            return code == ERROR_SUCCESS ? std::nullopt : std::optional<Error>(fail("WlanDeleteProfile", code));
+        });
+    }
+    std::optional<Error> disconnect(const std::string& interface_id) override {
+        return with_interface(interface_id, "WlanDisconnect", [&](HANDLE h, const GUID& g) -> std::optional<Error> {
+            const auto code = WlanDisconnect(h, &g, nullptr);
+            if (code != ERROR_SUCCESS) return fail("WlanDisconnect", code);
+            for (unsigned n = 0; n < 30; ++n) { // wait up to 3 s for Windows to report the adapter idle
+                const auto state = snapshot({}, false);
+                for (const auto& item : state.interfaces) if (equal_id(item.id, interface_id) && !item.associated) return std::nullopt;
+                std::this_thread::sleep_for(100ms);
+            }
+            return Error{"WlanDisconnect", ERROR_TIMEOUT, "Windows did not confirm the disconnection"};
+        });
+    }
+    InternetCheck check_internet(const Interface& i, std::stop_token stop) override {
+        InternetCheck out;
+        out.at = Clock::now();
+        sockaddr_in source{}; source.sin_family = AF_INET;
+        if (!i.index || !usable_ipv4(i.address) || InetPtonA(AF_INET, i.address.c_str(), &source.sin_addr) != 1) {
+            out.verdict = InternetVerdict::no_address; return out;
+        }
+        const Winsock wsa;
+        if (wsa.code) return out;
+        // 1. Gateway: three small echoes (a gateway may legitimately ignore ICMP).
+        const Icmp ping;
+        IN_ADDR gateway{};
+        if (InetPtonA(AF_INET, i.gateway.c_str(), &gateway) == 1) {
+            std::vector<double> samples;
+            for (unsigned n = 0; n < 3 && !stop.stop_requested(); ++n) if (const auto r = echo(ping, source.sin_addr, gateway, 600)) samples.push_back(*r);
+            out.gateway_ms = median_of(samples);
+        }
+        if (stop.stop_requested()) { out.verdict = InternetVerdict::not_run; return out; }
+        // 2. DNS through the adapter's own resolver.
+        const auto resolved = probe_resolve(i, source, stop);
+        if (!resolved) { out.verdict = stop.stop_requested() ? InternetVerdict::not_run : InternetVerdict::dns_failed; return out; }
+        out.dns_ms = resolved->second;
+        sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(80); target.sin_addr = resolved->first;
+        // 3. TCP handshakes: latency and loss of the path to the Internet, not just the gateway.
+        std::vector<double> rtts;
+        Socket http;
+        for (unsigned n = 0; n < 4 && !stop.stop_requested(); ++n) {
+            ++out.rtt_attempts;
+            Socket trial;
+            if (const auto ms = tcp_open(trial, i, source, target, 2500ms, stop)) {
+                rtts.push_back(*ms);
+                if (http.value == INVALID_SOCKET) { http.value = trial.value; trial.value = INVALID_SOCKET; }
+            }
+        }
+        out.rtt_replies = static_cast<unsigned>(rtts.size());
+        out.rtt_ms = median_of(rtts);
+        out.jitter_ms = jitter_of(rtts);
+        if (http.value == INVALID_SOCKET) { out.verdict = stop.stop_requested() ? InternetVerdict::not_run : InternetVerdict::unreachable; return out; }
+        // 4. One HTTP GET to Windows' own probe: the exact body proves Internet; a redirect is a portal.
+        const auto request = "GET " + std::string(probe_path) + " HTTP/1.1\r\nHost: " + std::string(probe_host) +
+            "\r\nUser-Agent: CampusLink\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+        const auto deadline = Clock::now() + 4s;
+        std::string_view pending = request;
+        while (!pending.empty() && ready(http.value, true, deadline, stop)) {
+            const auto n = send(http.value, pending.data(), static_cast<int>(pending.size()), 0);
+            if (n <= 0) break;
+            pending.remove_prefix(static_cast<std::size_t>(n));
+        }
+        std::string response;
+        while (pending.empty() && response.size() < 8192 && ready(http.value, false, deadline, stop)) {
+            char buffer[2048];
+            const auto n = recv(http.value, buffer, sizeof buffer, 0);
+            if (n <= 0) break;
+            response.append(buffer, static_cast<std::size_t>(n));
+        }
+        if (stop.stop_requested()) { out.verdict = InternetVerdict::not_run; return out; }
+        auto verdict = classify_probe_response(response);
+        out.verdict = verdict.verdict;
+        out.portal_url = std::move(verdict.portal_url);
+        return out;
+    }
 private:
+    template<class F> std::optional<Error> with_interface(const std::string& interface_id, const char* operation, F&& f) {
+        Wlan wlan;
+        std::vector<Error> errors;
+        const auto list = interfaces(wlan, errors);
+        if (!list) return errors.empty() ? fail(operation, ERROR_NOT_FOUND) : errors.front();
+        for (DWORD i = 0; i < list->dwNumberOfItems; ++i)
+            if (equal_id(guid_text(list->InterfaceInfo[i].InterfaceGuid), interface_id)) return f(wlan.value, list->InterfaceInfo[i].InterfaceGuid);
+        return fail(operation, ERROR_NOT_FOUND);
+    }
     std::optional<Error> request_wifi(const Bss& b, WifiMode mode, std::stop_token stop, WifiTiming& timing,
                                       const WifiBudget& budget, const WifiProgressSink& progress) override {
         return join(b, mode == WifiMode::assisted, stop, &timing, budget, progress);

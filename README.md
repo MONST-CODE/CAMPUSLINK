@@ -1,6 +1,6 @@
 # CAMPUSLINK
 
-Assistant de connexion Wi-Fi pour **Windows 11 x64**. L’application s’ouvre sur **Connexion Wi-Fi** : recherchez les réseaux, sélectionnez-en un et lancez la **Connexion normale** ou la **Connexion assistée directe**. Les étapes affichées (association, adresse IP, Internet) sont celles que Windows confirme ; chaque échec indique sa cause et l’action utile. Windows conserve la gestion des identifiants, du portail et des adresses IP.
+Assistant de connexion Wi-Fi pour **Windows 11 x64**. L’application s’ouvre sur **Connexion Wi-Fi** : un panneau d’état montre si Internet fonctionne vraiment (vérifié par CAMPUSLINK : latence, DNS, portail captif). Choisissez un réseau, y compris un réseau jamais utilisé (mot de passe saisi dans l’application), et **Se connecter** suit le plan des stratèges, qui essaie tous les points d’accès si le réseau est saturé. **Me garder connecté** se reconnecte seul si le lien tombe. Les étapes affichées (association, adresse IP, Internet) sont celles que Windows confirme ; chaque échec indique sa cause et l’action utile. Windows conserve la gestion des identifiants, du portail et des adresses IP.
 
 **EN.** CAMPUSLINK is a native Wi-Fi connection assistant. It opens on **Wi-Fi connection**: search, select a network, then connect normally or with assistance. Progress follows what Windows confirmed; failures state their cause and next step. Extract the whole portable ZIP and run `CampusLink.exe` next to `SDL3.dll`. Vulkan is preferred; SDL software rendering is the fallback.
 

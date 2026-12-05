@@ -141,15 +141,31 @@ int main(int argc, char* argv[]) {
         return 3;
 #endif
     }
+    if (argc == 2 && std::string_view{argv[1]} == "--internet-check") {
+        // Read-only field check of the active Wi-Fi link: low-volume probe, never changes the connection.
+        const auto snapshot = campuslink::net::platform().inspect({});
+        for (const auto& i : snapshot.interfaces) {
+            if (!i.wireless || !i.associated) continue;
+            const auto c = campuslink::net::platform().check_internet(i, {});
+            constexpr const char* names[]{"not_run", "no_address", "dns_failed", "unreachable", "portal", "internet"};
+            const auto num = [](std::optional<double> v) { return v ? std::to_string(static_cast<long long>(*v + 0.5)) : std::string("n/a"); };
+            std::printf("INTERNET_CHECK verdict=%s gateway_ms=%s dns_ms=%s rtt_ms=%s jitter_ms=%s handshakes=%u/%u portal_url=%s\n",
+                names[static_cast<unsigned>(c.verdict)], num(c.gateway_ms).c_str(), num(c.dns_ms).c_str(), num(c.rtt_ms).c_str(),
+                num(c.jitter_ms).c_str(), c.rtt_replies, c.rtt_attempts, c.portal_url.empty() ? "-" : c.portal_url.c_str());
+            return c.verdict == campuslink::net::InternetVerdict::internet ? 0 : 1;
+        }
+        std::fputs("No associated Wi-Fi adapter\n", stderr);
+        return 3;
+    }
     if (argc != 1 && !self_test && !ui_test && !graphics) {
-        std::fputs("Usage: CampusLink [--version | --self-test | --ui-smoke | --inventory-smoke | --profile | --graphics-smoke | --clp1-loopback PORT]\n", stderr);
+        std::fputs("Usage: CampusLink [--version | --self-test | --ui-smoke | --inventory-smoke | --internet-check | --profile | --graphics-smoke | --clp1-loopback PORT]\n", stderr);
         return 2;
     }
     const int result = self_test ? run(true) : campuslink::ui::run(ui_test || graphics, graphics);
     if (self_test && result == 0) {
         std::printf("PASS: SDL %d runtime, dummy window and quit event\n", SDL_GetVersion());
     }
-    if (ui_test && result == 0) std::puts("PASS: SDL dummy + ImGui software rendering, 13 panels and 8 connection states in four language/theme combinations and quit event");
-    if (graphics && result == 0) std::puts("PASS: native SDL Vulkan, 13 panels and 8 connection states in four language/theme combinations and quit event");
+    if (ui_test && result == 0) std::puts("PASS: SDL dummy + ImGui software rendering, 13 panels and 10 connection states in four language/theme combinations and quit event");
+    if (graphics && result == 0) std::puts("PASS: native SDL Vulkan, 13 panels and 10 connection states in four language/theme combinations and quit event");
     return result;
 }

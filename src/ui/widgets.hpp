@@ -180,4 +180,70 @@ inline void stepper(const Palette& p, std::span<const char* const> labels, std::
     ImGui::SetCursorScreenPos(origin);
     ImGui::Dummy({width, r * 2 + px(8) + ImGui::GetTextLineHeight() * 2.1f});
 }
+
+// Switch with its label on the right. Returns true when toggled.
+inline bool toggle(const Palette& p, const char* id, std::string_view label, bool* value) {
+    ImGui::PushID(id);
+    const float h = ImGui::GetFrameHeight() * 0.72f, w = h * 1.8f;
+    const auto pos = ImGui::GetCursorScreenPos();
+    const auto text_size = ImGui::CalcTextSize(label.data(), label.data() + label.size());
+    const float total = w + px(space::sm) + text_size.x;
+    const float y_off = (ImGui::GetFrameHeight() - h) * 0.5f;
+    const bool pressed = ImGui::InvisibleButton("##toggle", {total, ImGui::GetFrameHeight()});
+    if (pressed) *value = !*value;
+    const bool hovered = ImGui::IsItemHovered();
+    if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 a{pos.x, pos.y + y_off}, b{pos.x + w, pos.y + y_off + h};
+    draw->AddRectFilled(a, b, ImGui::GetColorU32(*value ? (hovered ? p.accent_hover : p.accent) : (hovered ? p.line_strong : p.line)), h * 0.5f);
+    const float r = h * 0.5f - px(2.5f);
+    const float cx = *value ? b.x - h * 0.5f : a.x + h * 0.5f;
+    draw->AddCircleFilled({cx, a.y + h * 0.5f}, r, ImGui::GetColorU32(*value ? p.on_accent : p.surface));
+    draw->AddText({b.x + px(space::sm), pos.y + (ImGui::GetFrameHeight() - text_size.y) * 0.5f}, ImGui::GetColorU32(p.text),
+        label.data(), label.data() + label.size());
+    ImGui::PopID();
+    return pressed;
+}
+// Solid status disc with a soft halo, vertically centred on a line of `height`.
+inline void status_dot(const Tone& t, float height) {
+    const auto pos = ImGui::GetCursorScreenPos();
+    const float r = height * 0.22f;
+    const ImVec2 c{pos.x + height * 0.5f, pos.y + height * 0.5f};
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->AddCircleFilled(c, height * 0.45f, ImGui::GetColorU32(t.soft));
+    draw->AddCircleFilled(c, r, ImGui::GetColorU32(t.strong));
+    ImGui::Dummy({height, height});
+}
+// Metric tile: muted caption, large value, optional unit. Width is the caller's column.
+inline void stat(const Palette& p, std::string_view label, std::string_view value, std::string_view unit = {}, const ImVec4* value_color = nullptr) {
+    const float width = ImGui::GetContentRegionAvail().x;
+    const auto start = ImGui::GetCursorScreenPos();
+    auto* draw = ImGui::GetWindowDrawList();
+    const float pad = px(space::md);
+    ImGui::PushFont(nullptr, body_size() * type::caption);
+    const float caption_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    ImGui::PushFont(nullptr, body_size() * type::title);
+    const float value_h = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    const float h = pad * 2 + caption_h + px(4) + value_h;
+    draw->AddRectFilled(start, {start.x + width, start.y + h}, ImGui::GetColorU32(p.sunken), px(8));
+    ImGui::SetCursorScreenPos({start.x + pad, start.y + pad});
+    ImGui::PushFont(nullptr, body_size() * type::caption);
+    ImGui::PushStyleColor(ImGuiCol_Text, p.muted); text(label); ImGui::PopStyleColor();
+    ImGui::PopFont();
+    ImGui::SetCursorScreenPos({start.x + pad, start.y + pad + caption_h + px(4)});
+    ImGui::PushFont(nullptr, body_size() * type::title);
+    ImGui::PushStyleColor(ImGuiCol_Text, value_color ? *value_color : p.text); text(value); ImGui::PopStyleColor();
+    ImGui::PopFont();
+    if (!unit.empty()) {
+        ImGui::SameLine(0, px(4));
+        ImGui::SetCursorScreenPos({ImGui::GetCursorScreenPos().x, start.y + pad + caption_h + px(4) + value_h - ImGui::GetTextLineHeight() * type::caption - px(2)});
+        ImGui::PushFont(nullptr, body_size() * type::caption);
+        ImGui::PushStyleColor(ImGuiCol_Text, p.muted); text(unit); ImGui::PopStyleColor();
+        ImGui::PopFont();
+    }
+    ImGui::SetCursorScreenPos(start);
+    ImGui::Dummy({width, h});
+}
 }

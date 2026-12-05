@@ -56,11 +56,16 @@ struct Interface {
     double rx_mbps{}, tx_mbps{};
     std::optional<int> rssi;
 };
+// Authentication Windows reports for a visible network (WLAN_AVAILABLE_NETWORK default algorithm).
+// Only open and WPA2/WPA3-Personal networks can get a profile created by CAMPUSLINK; enterprise
+// (802.1X, e.g. eduroam), OWE and legacy WEP/WPA1 stay with Windows' own connection flow.
+enum class WifiAuth { unknown, open, wpa2_personal, wpa3_personal, enterprise, owe, legacy };
 struct Bss {
     std::string interface_id, ssid, bssid, security, profile;
     int rssi{};
     unsigned mhz{}, channel{};
     bool infrastructure{true};
+    WifiAuth auth{WifiAuth::unknown};
 };
 struct Snapshot { std::vector<Interface> interfaces; std::vector<Error> errors; };
 // cached: Windows did not confirm a fresh scan for at least one adapter; its recent list was used.
@@ -148,8 +153,43 @@ struct WifiBudget {
     std::chrono::milliseconds address{std::chrono::seconds(40)};
     std::chrono::milliseconds internet{std::chrono::seconds(12)};
 };
+// Active, low-volume Internet check run by CAMPUSLINK on one adapter, bound to its address:
+// gateway echo, one DNS A query to the adapter's resolver, a few TCP handshakes and one HTTP GET
+// to Windows' own connectivity probe (www.msftconnecttest.com/connecttest.txt). It measures the
+// current link; it is not a throughput test.
+enum class InternetVerdict { not_run, no_address, dns_failed, unreachable, portal, internet };
+struct InternetCheck {
+    InternetVerdict verdict{InternetVerdict::not_run};
+    std::optional<double> gateway_ms, dns_ms, rtt_ms, jitter_ms; // rtt: median TCP handshake to the probe host
+    unsigned rtt_attempts{}, rtt_replies{};
+    std::string portal_url;   // validated http(s) redirect target reported by the probe, if any
+    Clock::time_point at{};
+};
+inline constexpr std::string_view probe_host = "www.msftconnecttest.com";
+inline constexpr std::string_view probe_path = "/connecttest.txt";
+inline constexpr std::string_view probe_body = "Microsoft Connect Test";
+// Classify a raw HTTP/1.x response to the probe request. Pure; unit-tested.
+struct ProbeResponse { InternetVerdict verdict{InternetVerdict::unreachable}; std::string portal_url; };
+ProbeResponse classify_probe_response(std::string_view response);
+// Accept only a bounded, printable http:// or https:// URL; anything else becomes empty.
+std::string sanitize_portal_url(std::string_view url);
+// Median and mean absolute successive difference of samples, for the link check summary.
+std::optional<double> median_of(std::vector<double>);
+std::optional<double> jitter_of(const std::vector<double>&);
 struct Backend {
     virtual ~Backend() = default;
+    // Create a Windows profile from profile XML (Windows stores and protects the key; CAMPUSLINK
+    // keeps no copy) and remove one CAMPUSLINK created when it proved unusable.
+    virtual std::optional<Error> add_profile(const std::string& /*interface_id*/, const std::string& /*xml*/) {
+        return Error{"WlanSetProfile", 50, "Profile creation is not supported on this platform"};
+    }
+    virtual std::optional<Error> remove_profile(const std::string& /*interface_id*/, const std::string& /*profile*/) {
+        return Error{"WlanDeleteProfile", 50, "Profile removal is not supported on this platform"};
+    }
+    virtual std::optional<Error> disconnect(const std::string& /*interface_id*/) {
+        return Error{"WlanDisconnect", 50, "Disconnect is not supported on this platform"};
+    }
+    virtual InternetCheck check_internet(const Interface&, std::stop_token) { return {}; }
     virtual Snapshot inspect(std::stop_token) = 0;
     virtual Discovery scan(std::stop_token) = 0;
     virtual std::optional<Error> connect(const Bss&, std::stop_token) = 0;
@@ -215,7 +255,9 @@ struct WifiResult {
     std::optional<Interface> link;
     std::vector<WifiAttempt> attempts;
     Reachability evidence{Reachability::unknown};
+    std::optional<InternetCheck> check;      // CAMPUSLINK's own active check of the resulting link
     bool restored{}, recovery_attempted{};
+    bool profile_created{}, profile_removed{}; // new-network flow: profile added, then withdrawn on failure
     Clock::time_point finished{};
     std::chrono::milliseconds elapsed{};
 };
@@ -232,6 +274,52 @@ std::optional<StartChoice> recommend_start(std::span<const Bss> candidates, cons
 unsigned channel_density(const Discovery&, const Bss&);
 std::vector<Bss> wifi_plan(const Bss& selected, const Discovery&, const Snapshot&, WifiMode, WifiPolicy = {}, Clock::time_point = Clock::now());
 WifiResult connect_wifi(Backend&, const Bss& selected, const Discovery&, WifiMode, std::stop_token, WifiPolicy = {});
+
+// ---- Networks without a Windows profile -------------------------------------------------------
+constexpr bool can_create_profile(WifiAuth a) {
+    return a == WifiAuth::open || a == WifiAuth::wpa2_personal || a == WifiAuth::wpa3_personal;
+}
+constexpr bool needs_key(WifiAuth a) { return a == WifiAuth::wpa2_personal || a == WifiAuth::wpa3_personal; }
+enum class KeyProblem { none, empty, too_short, too_long, invalid_character };
+// WPA2/WPA3-Personal passphrase: 8..63 printable ASCII; WPA2 also accepts a 64-digit hex key.
+KeyProblem check_key(WifiAuth, std::string_view key);
+// Profile name CAMPUSLINK gives a network: its readable SSID (UTF-8, controls replaced).
+std::string profile_name_for(std::string_view escaped_ssid);
+// WLANProfile v1 XML for an open or WPA2/WPA3-Personal network. The SSID is written as hex so
+// any octets round-trip. Returns nothing for an unsupported auth or an invalid key.
+std::optional<std::string> profile_xml(std::string_view escaped_ssid, WifiAuth, std::string_view key, bool auto_connect);
+// Overwrite a secret in memory before releasing it.
+void wipe(std::string&) noexcept;
+struct NewNetwork { std::string key; bool auto_connect{true}; };
+// Create the profile, connect with assistance, keep the profile on any usable link, and withdraw it
+// when the network rejected it (wrong key, incompatible profile) or nothing was ever associated.
+// `request.key` is wiped before returning.
+WifiResult connect_new_network(Backend&, const Bss& selected, Discovery scan, std::stop_token, WifiPolicy, NewNetwork request);
+
+// ---- Keep connected (automatic, bounded reconnection) -----------------------------------------
+// The network the user asked CAMPUSLINK to keep. Nothing here runs without that explicit choice.
+struct KeepTarget { std::string interface_id, ssid, profile, security; };
+struct KeepState {
+    unsigned failures{};              // consecutive unsuccessful reconnections (drives the backoff)
+    unsigned internet_misses{};       // consecutive failed Internet checks while associated
+    Clock::time_point lost_since{};   // first observation of the adapter without this network
+    Clock::time_point next_try{};     // no reconnection before this instant
+};
+enum class KeepAction {
+    none,
+    wait_windows,   // link lost very recently: give Windows' own auto-connect a chance first
+    reconnect,      // adapter idle: scan and reconnect to the kept network
+    reassociate,    // associated but Internet repeatedly unreachable: move to another AP / rejoin
+    portal,         // sign-in required: nothing to retry, the user must sign in
+    other_network,  // the adapter is on another network (user's choice): stop keeping
+    backoff,        // a reconnection is due but the backoff has not elapsed
+};
+inline constexpr auto keep_grace = std::chrono::seconds(8);
+inline constexpr unsigned keep_internet_misses = 3;
+// 10 s, 20 s, 40 s, 80 s, 160 s, then every 5 minutes.
+Clock::duration keep_backoff(unsigned failures);
+KeepAction keep_decide(const KeepTarget&, KeepState&, const Interface* adapter, std::optional<InternetVerdict> latest, Clock::time_point now);
+void keep_record(KeepState&, bool success, Clock::time_point now);
 // Propose (never perform) moving the current association to a clearly stronger access point of the
 // same saved network. Returns a suggestion only when the active link is at or below weak_floor_dbm
 // AND an eligible access point improves RSSI by at least min_gain_db (hysteresis). The caller proposes.

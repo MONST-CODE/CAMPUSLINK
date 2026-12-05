@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 — Join any network, verify Internet, stay connected; redesigned connection page
+
+- **Networks without a Windows profile** (open, WPA2-Personal, WPA3-Personal): enter the password in CAMPUSLINK; it creates the Windows profile (Windows stores the key, CAMPUSLINK keeps no copy and wipes its buffers), connects with assistance, and removes the profile if the network rejects it or nothing was reached. Enterprise (802.1X/eduroam), OWE and legacy WEP/WPA1 stay with Windows settings, with an explanation. Scan results now carry the authentication Windows reports.
+- **CAMPUSLINK's own Internet check**, bound to the Wi-Fi address: gateway echo, one DNS query to the adapter's resolver, four TCP handshakes and one HTTP GET to Windows' own probe address. It reports *Internet verified*, *portal* (with the portal's redirect URL, sanitized), *DNS failed* or *unreachable*, with latency, jitter, gateway and DNS times. Used after every connection (conclusive results no longer wait for Windows' report), every 30 s while watching/keeping, and on demand (*Test Internet*). `CampusLink --internet-check` runs it from the command line (read-only).
+- **Keep me connected** (explicit, session-only): if the link drops, Windows gets 8 s to reconnect, then CAMPUSLINK scans and reconnects to the same network with the full access-point sweep; if Internet fails three checks in a row while associated, it moves to another access point of the network (or rejoins). Backoff 10 s → 5 min. Never another network; stops if the user switches networks; waits on captive portals.
+- **Redesigned connection page**: full-width status panel (state, network, latency/jitter/gateway/DNS/signal/IPv4 tiles, switches), one primary *Connect* action driven by the **strategists' plan** (ranked access points with the reason for each), saturated-network sweep on by default, Windows' own mode and start access point under *Advanced options*, password form for new networks, authentication badges.
+- Unit tests 65 (profile XML and key validation, new-network flow, probe classification, CNAME DNS parsing, keep-connected policy).
+
 ## 0.5.0 — Connection-first: memory, strategists and link watch
 
 - Per-environment memory (local, user-clearable): CAMPUSLINK remembers, per network, the access point that worked, whether a sign-in was needed and typical timings, and starts from what worked next time. A "Known network" badge, a sign-in hint and a "forget" control expose it.
