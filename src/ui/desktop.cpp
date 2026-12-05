@@ -68,6 +68,9 @@ struct View {
     net::KeepAction keep_action{net::KeepAction::none};           // latest decision, for display
     unsigned keep_failures{}, keep_reconnections{};
     net::Clock::time_point keep_next{}, keep_last_success{};
+    std::vector<net::Uplink> uplinks;                             // real independent paths (ADR 0004 Track 2)
+    net::Clock::time_point uplinks_at{};
+    bool allow_metered{};                                         // let a metered/cellular uplink carry a full share
     std::optional<std::array<lab::Result, 3>> path_lab;
     int path_lab_scenario{};
     std::vector<net::Scope> scopes;
@@ -426,6 +429,27 @@ public:
             finish_wifi(*start, net::WifiMode::assisted, std::move(result), stop);
         });
     }
+    // Multi-path: list every real independent uplink and measure each with the active Internet check.
+    // Read-only; it never changes a connection. Aggregation combines real paths; it cannot multiply
+    // a single radio.
+    void measure_uplinks() {
+        run(english(Key::MultipathTask), [this](auto stop) {
+            auto snap = net::platform().inspect(stop);
+            auto uplinks = net::enumerate_uplinks(snap);
+            update([&](View& v) { v.hardware = snap; v.uplinks = uplinks; v.uplinks_at = net::Clock::now(); v.inspected_at = v.uplinks_at; });
+            for (auto& u : uplinks) {
+                if (stop.stop_requested()) break;
+                for (const auto& i : snap.interfaces) if (i.id == u.interface_id) {
+                    const auto c = net::platform().check_internet(i, stop);
+                    u.verdict = c.verdict; u.rtt_ms = c.rtt_ms; u.loss_percent = c.rtt_attempts ? std::optional<double>(100.0 * (c.rtt_attempts - c.rtt_replies) / c.rtt_attempts) : std::nullopt;
+                    u.measured = true;
+                    update([&](View& v) { v.uplinks = uplinks; v.uplinks_at = net::Clock::now(); });
+                    break;
+                }
+            }
+            update([&](View& v) { v.status = english(Key::MultipathDone); });
+        });
+    }
     void clear_wifi_history() { update([](View& v) { v.wifi_history.clear(); }); }
     void forget_network(std::string ssid, std::string security) {
         if (busy()) return;
@@ -700,9 +724,9 @@ bool consent_box(const char* id, const char* label, bool* value) {
     return changed;
 }
 
-enum class Page { connect, diagnostics, hardware, radio, discovery, virtual_lab, experiments, trials, performance, intelligence, paths, settings, about, count };
+enum class Page { connect, multipath, diagnostics, hardware, radio, discovery, virtual_lab, experiments, trials, performance, intelligence, paths, settings, about, count };
 constexpr auto page_count = static_cast<unsigned>(Page::count);
-constexpr std::array<Key, page_count> page_keys{Key::NavConnect, Key::LogsDiagnostics, Key::HardwareLab, Key::RadioCapabilities, Key::NetworkDiscovery,
+constexpr std::array<Key, page_count> page_keys{Key::NavConnect, Key::NavMultipath, Key::LogsDiagnostics, Key::HardwareLab, Key::RadioCapabilities, Key::NetworkDiscovery,
     Key::VirtualClientLab, Key::ExperimentCenter, Key::LabTrialsTitle, Key::PerformanceLab, Key::IntelligenceEngine, Key::PathSpace, Key::Settings, Key::About};
 struct NavGroup { Key title; Page first, last; };
 constexpr std::array nav_groups{NavGroup{Key::NavSectionConnect, Page::connect, Page::diagnostics},
@@ -1503,6 +1527,86 @@ struct Screen {
         switch_dialog(worker);
     }
 
+    // ---- multi-path (ADR 0004 Track 2) ----------------------------------------------------------
+    const char* uplink_kind_name(net::UplinkKind k) const {
+        switch (k) {
+        case net::UplinkKind::wifi: return "Wi-Fi";
+        case net::UplinkKind::ethernet: return "Ethernet";
+        case net::UplinkKind::cellular: return tr(Key::UplinkCellular);
+        case net::UplinkKind::other: break;
+        }
+        return tr(Key::UplinkOther);
+    }
+    void multipath_page(Worker& worker) {
+        const auto& c = colors();
+        page_header(Key::NavMultipath, tr(Key::MultipathSubtitle));
+        if (w::begin_card(c, "mp-intro", 0, true)) {
+            w::banner(c.info, c, tr(Key::MultipathHonestTitle), tr(Key::MultipathHonestBody));
+        }
+        w::end_card();
+        w::gap(space::md);
+        if (w::begin_card(c, "mp-paths")) {
+            w::heading(c, tr(Key::UplinksTitle));
+            if (view.uplinks_at != net::Clock::time_point{}) w::caption(c, age_text(view.uplinks_at, Key::UpdatedSeconds, Key::UpdatedMinutes), false);
+            else w::caption(c, tr(Key::UplinksNever), false);
+            w::gap(space::sm);
+            ImGui::BeginDisabled(worker.busy());
+            if (w::button(c, tr(Key::DetectUplinks), w::Kind::primary)) worker.measure_uplinks();
+            ImGui::EndDisabled();
+            w::gap(space::sm);
+            if (view.uplinks.empty() && view.uplinks_at != net::Clock::time_point{}) w::caption(c, tr(Key::UplinksEmpty));
+            const auto shares = net::distribute_connections(view.uplinks, view.allow_metered);
+            const auto share_of = [&](const std::string& id) -> double {
+                for (const auto& s : shares) if (s.interface_id == id) return s.weight;
+                return 0;
+            };
+            for (const auto& u : view.uplinks) {
+                w::gap(space::sm);
+                const auto tone = !u.measured ? c.neutral : u.verdict == net::InternetVerdict::internet ? c.success :
+                    u.verdict == net::InternetVerdict::portal ? c.warning : c.danger;
+                w::status_dot(tone, ImGui::GetTextLineHeight() * 1.6f); ImGui::SameLine(0, w::px(space::md));
+                ImGui::BeginGroup();
+                std::string head = uplink_kind_name(u.kind);
+                if (u.metered) head += std::string(" · ") + tr(Key::UplinkMetered);
+                w::sized(type::heading, head, &c.text, false);
+                std::string sub = u.name.empty() ? u.address : u.name;
+                sub += " · " + std::string(tr(Key::Gateway)) + " " + u.gateway;
+                if (u.measured && u.rtt_ms) sub += format(" · %.0f ms", *u.rtt_ms);
+                if (u.measured) {
+                    const auto vk = u.verdict == net::InternetVerdict::internet ? Key::HeroInternetVerified :
+                        u.verdict == net::InternetVerdict::portal ? Key::PortalReported :
+                        u.verdict == net::InternetVerdict::dns_failed ? Key::HeroDnsFailed :
+                        u.verdict == net::InternetVerdict::no_address ? Key::HeroNoAddress : Key::HeroUnreachable;
+                    sub += std::string(" · ") + tr(vk);
+                }
+                w::caption(c, sub, false);
+                ImGui::EndGroup();
+                if (net::aggregation_possible(view.uplinks)) {
+                    ImGui::SameLine();
+                    const float pct = static_cast<float>(share_of(u.interface_id) * 100);
+                    const auto badge = format(tr(Key::UplinkShare), pct);
+                    ImGui::SameLine(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize(badge.c_str()).x - w::px(16)));
+                    w::badge(pct >= 50 ? c.success : pct >= 10 ? Tone{c.accent_text, c.accent_soft} : c.neutral, badge);
+                }
+            }
+        }
+        w::end_card();
+        w::gap(space::md);
+        if (w::begin_card(c, "mp-plan", 0, true)) {
+            if (net::aggregation_possible(view.uplinks)) {
+                w::heading(c, tr(Key::AggregationReadyTitle));
+                w::caption(c, tr(Key::AggregationReadyBody));
+                w::gap(space::sm);
+                if (w::toggle(c, "metered", tr(Key::AllowMetered), &view.allow_metered)) {}
+                w::caption(c, tr(Key::AllowMeteredHint));
+            } else {
+                w::heading(c, tr(Key::AggregationWaitingTitle));
+                w::caption(c, tr(Key::AggregationWaitingBody));
+            }
+        }
+        w::end_card();
+    }
+
     void about() {
         const auto& c = colors();
         if (w::begin_card(c, "about-intro")) { paragraph(tr(Key::AboutIntro)); }
@@ -1608,6 +1712,7 @@ struct Screen {
         };
         switch (page) {
         case Page::connect: connect_page(worker); break;
+        case Page::multipath: multipath_page(worker); break;
         case Page::diagnostics: {
             page_header(Key::LogsDiagnostics);
             if (w::begin_card(tokens, "env")) {

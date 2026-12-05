@@ -224,4 +224,62 @@ void keep_record(KeepState& state, bool success, Clock::time_point now) {
     state.next_try = now + keep_backoff(state.failures);
     if (state.failures < 64) ++state.failures;
 }
+
+// ---- Multi-path --------------------------------------------------------------------------------
+UplinkKind classify_uplink(const Interface& i) {
+    if (i.wireless) return UplinkKind::wifi;
+    // A phone shared by USB, or a cellular modem, usually appears as an Ethernet-like adapter whose
+    // description names the tether. Treat those as metered cellular; a plain NIC is ethernet.
+    auto d = lower(i.description + " " + i.name);
+    for (const auto* needle : {"rndis", "remote ndis", "ndis based internet", "usb", "iphone", "ipad", "android",
+                               "mobile", "cellular", "wwan", "tether", "huawei", "samsung", "xiaomi", "modem"})
+        if (d.find(needle) != std::string::npos) return UplinkKind::cellular;
+    return UplinkKind::ethernet;
+}
+std::vector<Uplink> enumerate_uplinks(const Snapshot& snap) {
+    std::vector<Uplink> out;
+    for (const auto& i : snap.interfaces) {
+        if (!i.up || i.kind == "Loopback" || !usable_ipv4(i.address) || !usable_ipv4(i.gateway)) continue;
+        // Collapse adapters that share a gateway: that is one real path, not two.
+        if (std::any_of(out.begin(), out.end(), [&](const Uplink& u) { return u.gateway == i.gateway; })) continue;
+        Uplink u;
+        u.interface_id = i.id; u.name = i.name.empty() ? i.description : i.name;
+        u.address = i.address; u.gateway = i.gateway; u.index = i.index;
+        u.kind = classify_uplink(i);
+        u.metered = u.kind == UplinkKind::cellular;
+        out.push_back(std::move(u));
+    }
+    return out;
+}
+std::vector<UplinkShare> distribute_connections(const std::vector<Uplink>& uplinks, bool allow_metered) {
+    // An uplink is usable unless a measurement said it does not reach the Internet.
+    std::vector<const Uplink*> usable;
+    for (const auto& u : uplinks)
+        if (!u.measured || u.verdict == InternetVerdict::internet || u.verdict == InternetVerdict::portal) usable.push_back(&u);
+    std::vector<UplinkShare> shares;
+    if (usable.empty()) return shares;
+    double total{};
+    for (const auto* u : usable) {
+        // Health score: 1 at <=20 ms, decaying with RTT; halved per lost tenth. Unmeasured = 1.
+        double score = 1.0;
+        if (u->measured) {
+            const double rtt = u->rtt_ms.value_or(60.);
+            score = 20.0 / std::max(20.0, rtt);
+            if (u->loss_percent) score *= std::max(0.05, 1.0 - *u->loss_percent / 100.0 * 2.0);
+        }
+        if (u->metered) score *= allow_metered ? 0.5 : 0.1; // backup/overflow only
+        score = std::max(score, 0.01);
+        shares.push_back({u->interface_id, score, u->kind});
+        total += score;
+    }
+    for (auto& s : shares) s.weight /= total;
+    return shares;
+}
+const UplinkShare* pick_uplink(const std::vector<UplinkShare>& shares, double unit_random) {
+    if (shares.empty()) return nullptr;
+    const double r = std::clamp(unit_random, 0.0, 0.999999);
+    double cumulative{};
+    for (const auto& s : shares) { cumulative += s.weight; if (r < cumulative) return &s; }
+    return &shares.back();
+}
 }

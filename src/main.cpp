@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <charconv>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #ifndef CAMPUSLINK_VERSION
 #error The build must define CAMPUSLINK_VERSION from VERSION.
@@ -157,15 +159,37 @@ int main(int argc, char* argv[]) {
         std::fputs("No associated Wi-Fi adapter\n", stderr);
         return 3;
     }
+    if (argc == 2 && std::string_view{argv[1]} == "--uplinks") {
+        // Read-only: list every real independent uplink and measure each. No connection is changed.
+        const auto snapshot = campuslink::net::platform().inspect({});
+        const auto uplinks = campuslink::net::enumerate_uplinks(snapshot);
+        std::printf("UPLINKS count=%zu aggregation_possible=%s\n", uplinks.size(),
+            campuslink::net::aggregation_possible(uplinks) ? "yes" : "no");
+        constexpr const char* kinds[]{"wifi", "ethernet", "cellular", "other"};
+        constexpr const char* verdicts[]{"not_run", "no_address", "dns_failed", "unreachable", "portal", "internet"};
+        std::vector<campuslink::net::Uplink> measured = uplinks;
+        for (auto& u : measured) {
+            for (const auto& i : snapshot.interfaces) if (i.id == u.interface_id) {
+                const auto c = campuslink::net::platform().check_internet(i, {});
+                u.verdict = c.verdict; u.rtt_ms = c.rtt_ms; u.measured = true;
+                std::printf("  %-8s %-16s gw=%-15s %-11s rtt_ms=%s\n", kinds[static_cast<unsigned>(u.kind)], u.address.c_str(),
+                    u.gateway.c_str(), verdicts[static_cast<unsigned>(c.verdict)], u.rtt_ms ? std::to_string(static_cast<long long>(*u.rtt_ms + 0.5)).c_str() : "n/a");
+                break;
+            }
+        }
+        const auto shares = campuslink::net::distribute_connections(measured, true);
+        for (const auto& sh : shares) std::printf("  plan %-8s %s -> %.0f%%\n", kinds[static_cast<unsigned>(sh.kind)], sh.interface_id.c_str(), sh.weight * 100);
+        return uplinks.empty() ? 1 : 0;
+    }
     if (argc != 1 && !self_test && !ui_test && !graphics) {
-        std::fputs("Usage: CampusLink [--version | --self-test | --ui-smoke | --inventory-smoke | --internet-check | --profile | --graphics-smoke | --clp1-loopback PORT]\n", stderr);
+        std::fputs("Usage: CampusLink [--version | --self-test | --ui-smoke | --inventory-smoke | --internet-check | --uplinks | --profile | --graphics-smoke | --clp1-loopback PORT]\n", stderr);
         return 2;
     }
     const int result = self_test ? run(true) : campuslink::ui::run(ui_test || graphics, graphics);
     if (self_test && result == 0) {
         std::printf("PASS: SDL %d runtime, dummy window and quit event\n", SDL_GetVersion());
     }
-    if (ui_test && result == 0) std::puts("PASS: SDL dummy + ImGui software rendering, 13 panels and 10 connection states in four language/theme combinations and quit event");
-    if (graphics && result == 0) std::puts("PASS: native SDL Vulkan, 13 panels and 10 connection states in four language/theme combinations and quit event");
+    if (ui_test && result == 0) std::puts("PASS: SDL dummy + ImGui software rendering, 14 panels and 10 connection states in four language/theme combinations and quit event");
+    if (graphics && result == 0) std::puts("PASS: native SDL Vulkan, 14 panels and 10 connection states in four language/theme combinations and quit event");
     return result;
 }

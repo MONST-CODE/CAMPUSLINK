@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 — Multi-path, Track 2 started: real independent uplinks only
+
+- New **Multi-path** page. CAMPUSLINK enumerates every *real* independent uplink — a distinct
+  physical adapter with its own usable IPv4 address and gateway (Wi-Fi, Ethernet, a phone shared by
+  USB cable / cellular tether) — collapsing adapters that share a gateway, and measures each with the
+  0.6 Internet check (verdict, latency, loss). It is read-only and changes no connection.
+- **Honest aggregation.** With two or more real uplinks, a pure, unit-tested distributor
+  (`distribute_connections`) spreads new connections across them weighted by health, keeps a
+  metered/cellular link as backup/overflow unless allowed, and drops a dead link so the others take
+  over. The page states plainly that one radio cannot be multiplied: spoofing MAC/IP to claim several
+  addresses on one network adds no throughput on a single radio and only takes bandwidth from other
+  users — it is refused. Byte-level splitting of one stream and whole-system transparent aggregation
+  remain Track 3 (MPTCP or a self-hosted gateway).
+- `CampusLink --uplinks` lists and measures the real uplinks and prints the distribution plan.
+- ADR 0004 Track 2 moved from deferred to **started** (application-level, no-privilege). 67 unit
+  tests (was 65): uplink enumeration/classification, distribution weighting, failover, weighted pick.
+
 ## 0.6.0 — Join any network, verify Internet, stay connected; redesigned connection page
 
 - **Networks without a Windows profile** (open, WPA2-Personal, WPA3-Personal): enter the password in CAMPUSLINK; it creates the Windows profile (Windows stores the key, CAMPUSLINK keeps no copy and wipes its buffers), connects with assistance, and removes the profile if the network rejects it or nothing was reached. Enterprise (802.1X/eduroam), OWE and legacy WEP/WPA1 stay with Windows settings, with an explanation. Scan results now carry the authentication Windows reports.

@@ -1,6 +1,6 @@
 # ADR 0004 — « Connexion d'abord », qualité du lien unique, et agrégation différée
 
-**Statut :** Piste 1 **implémentée** en 0.5.0 (mémoire par environnement, stratèges de sélection, balayage multi-AP borné, surveillance optionnelle avec roaming proposé). Pistes 2 et 3 reportées. Cible : 0.5.x. Fait suite à [ADR 0002](0002-connectivity-evidence.md) et [ADR 0003](0003-connection-reliability-and-workspace.md).
+**Statut :** Piste 1 **implémentée** en 0.5.0 (mémoire par environnement, stratèges de sélection, balayage multi-AP borné, surveillance optionnelle avec roaming proposé), étendue en 0.6.0 (connexion aux réseaux non enregistrés, test Internet propre, reconnexion automatique). **Piste 2 démarrée** en 0.7.0 : mode application sans privilège — détection et mesure des liens réellement indépendants, répartition des connexions. Piste 3 reportée. Cible : 0.7.x. Fait suite à [ADR 0002](0002-connectivity-evidence.md) et [ADR 0003](0003-connection-reliability-and-workspace.md).
 
 ## Contexte et priorité
 
@@ -106,11 +106,12 @@ Toute transition est décidée à partir d'observations du backend ; l'interface
 
 - Jamais de contournement d'authentification, de portail captif ou de politique d'un réseau non administré par l'utilisateur. Maximiser la réussite **dans l'autorisé** uniquement.
 - Jamais présenter un client simulé comme une radio, ni additionner des débits théoriques, ni annoncer un gain non mesuré.
+- Jamais usurper d’adresse MAC/IP pour obtenir plusieurs adresses sur un réseau : sur une radio unique cela n’ajoute aucun débit et retire de la bande passante aux autres usagers. Le multi-chemin n’agrège que des liens physiques réellement distincts.
 
 ## Étapes
 
 - **Piste 1 (0.5, livrable sur un seul PC)** : couche décision + mémoire par environnement + balayage multi-AP + surveillance optionnelle du lien avec changement **proposé**. Tout « connexion qui réussit » + « garder le meilleur lien ». Aucun matériel supplémentaire.
-- **Piste 2 (expérimentale, reportée)** : agrégation sur deux chemins réels, à commencer par le cas *Wi-Fi + téléphone USB*, mode application sans privilège, mesuré.
+- **Piste 2 (démarrée en 0.7.0)** : agrégation sur deux chemins réels, à commencer par le cas *Wi-Fi + téléphone USB*, mode application sans privilège, mesuré. Livré : énumération des liens indépendants (adaptateur distinct, adresse et passerelle propres ; les adaptateurs à passerelle commune sont fusionnés), mesure par lien (test Internet 0.6), et répartition des connexions pondérée par la qualité avec bascule sur panne et traitement « secours » des liens limités (`distribute_connections`, testé). Reste à livrer dans la Piste 2 : le proxy local qui lie effectivement chaque connexion sortante à l’interface choisie (`IP_UNICAST_IF`, déjà utilisé ailleurs).
 - **Piste 3 (future, documentée)** : passerelle auto-hébergée pour l'agrégation de tout le trafic.
 
 ## Conséquences

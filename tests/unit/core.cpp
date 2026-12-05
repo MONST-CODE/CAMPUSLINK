@@ -743,6 +743,47 @@ int main() {
         adapter.ssid = "Other";
         require(net::keep_decide(keep, st, &adapter, std::nullopt, t + 100s) == KeepAction::other_network, "fought the user's network choice");
     });
+    check("uplink enumeration classifies real independent paths and collapses shared gateways", [] {
+        using net::UplinkKind;
+        net::Snapshot snap;
+        auto wifi = wifi_interface("wifi0", "radio0"); wifi.up = true; wifi.address = "192.0.2.10"; wifi.gateway = "192.0.2.1";
+        wifi.description = "Intel Wi-Fi 6 AX201";
+        net::Interface tether; tether.id = "usb0"; tether.up = true; tether.address = "172.20.10.3"; tether.gateway = "172.20.10.1";
+        tether.name = "Remote NDIS based Internet Sharing Device"; tether.kind = "Physical (reported)";
+        net::Interface eth; eth.id = "eth0"; eth.up = true; eth.address = "10.0.0.5"; eth.gateway = "10.0.0.1"; eth.name = "Realtek Gaming Ethernet";
+        eth.kind = "Physical (reported)";
+        net::Interface dup; dup.id = "eth1"; dup.up = true; dup.address = "10.0.0.6"; dup.gateway = "10.0.0.1"; dup.kind = "Physical (reported)";
+        net::Interface apipa; apipa.id = "x"; apipa.up = true; apipa.address = "169.254.1.2"; apipa.gateway = "169.254.1.1";
+        snap.interfaces = {wifi, tether, eth, dup, apipa};
+        const auto u = net::enumerate_uplinks(snap);
+        require(u.size() == 3, "wrong uplink count (APIPA kept or shared gateway not collapsed)");
+        require(u[0].kind == UplinkKind::wifi && u[1].kind == UplinkKind::cellular && u[1].metered && u[2].kind == UplinkKind::ethernet,
+            "uplink classification wrong");
+        require(net::aggregation_possible(u) && !net::aggregation_possible({u[0]}), "aggregation readiness wrong");
+        require(net::classify_uplink(eth) == UplinkKind::ethernet && net::enumerate_uplinks({}).empty(), "edge cases");
+    });
+    check("connection distribution weights by health and treats metered as overflow", [] {
+        net::Uplink wifi; wifi.interface_id = "wifi0"; wifi.kind = net::UplinkKind::wifi;
+        wifi.measured = true; wifi.verdict = net::InternetVerdict::internet; wifi.rtt_ms = 20;
+        net::Uplink cell; cell.interface_id = "usb0"; cell.kind = net::UplinkKind::cellular; cell.metered = true;
+        cell.measured = true; cell.verdict = net::InternetVerdict::internet; cell.rtt_ms = 40;
+        auto backup = net::distribute_connections({wifi, cell}, false);
+        require(backup.size() == 2 && backup[0].weight > 0.85 && backup[1].weight < 0.15, "metered not treated as backup");
+        auto both = net::distribute_connections({wifi, cell}, true);
+        require(both[0].weight > both[1].weight && both[1].weight > 0.15, "allow_metered did not raise the cellular share");
+        // A dead uplink drops out; the survivor takes everything.
+        net::Uplink dead = cell; dead.verdict = net::InternetVerdict::unreachable;
+        auto failover = net::distribute_connections({wifi, dead}, true);
+        require(failover.size() == 1 && failover[0].interface_id == "wifi0" && std::abs(failover[0].weight - 1.0) < 1e-9, "failover kept a dead uplink");
+        require(net::distribute_connections({}, true).empty(), "empty uplinks");
+        // Unmeasured uplinks are assumed healthy and split evenly.
+        net::Uplink a; a.interface_id = "a"; net::Uplink b; b.interface_id = "b";
+        auto even = net::distribute_connections({a, b}, false);
+        require(std::abs(even[0].weight - 0.5) < 1e-9, "unmeasured uplinks not even");
+        const auto* first = net::pick_uplink(even, 0.25);
+        const auto* second = net::pick_uplink(even, 0.75);
+        require(first && second && first->interface_id == "a" && second->interface_id == "b" && !net::pick_uplink({}, 0.5), "weighted pick wrong");
+    });
     check("50k logical clients deterministic completion", [] {
         sim::Lab lab({50000, 50000, 250, 42, Scenario::healthy});
         while (!lab.done()) lab.step(2048);

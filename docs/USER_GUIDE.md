@@ -30,6 +30,12 @@ Si le réseau n’a pas de profil, **Ouvrir les paramètres Wi-Fi de Windows**, 
 - **Réseaux non enregistrés** (ouverts, WPA2/WPA3-Personnel) : saisissez le mot de passe, puis **Se connecter**. Le mot de passe est transmis à Windows, qui le conserve ; s’il est refusé, le profil créé est supprimé. Les réseaux d’entreprise (802.1X, eduroam) se configurent une fois dans les paramètres Windows.
 - **Connexion intelligente** : avant de se connecter, CAMPUSLINK affiche le **plan des stratèges**, c’est-à-dire l’ordre d’essai des points d’accès et la raison de chaque choix. Seule votre carte Wi-Fi se connecte. L’option *Réseau saturé : essayer tous les points d’accès* est activée par défaut. La connexion normale de Windows et le choix manuel du point d’accès sont dans **Options avancées**.
 
+### Multi-chemin (0.7)
+
+La page **Multi-chemin** combine plusieurs liens **réellement indépendants** pour plus de débit et de résilience. Important : votre carte Wi-Fi est **un seul chemin** — obtenir plusieurs adresses IP sur un même réseau n’ajoute aucun débit (même temps d’antenne) et retire de la bande passante aux autres. Un vrai gain exige un vrai second lien : **téléphone partagé par câble USB**, seconde carte Wi-Fi/USB, ou **Ethernet**.
+
+**Détecter et mesurer les liens** liste chaque lien indépendant (adaptateur, adresse, passerelle) et teste l’Internet de chacun. Avec au moins deux liens, CAMPUSLINK répartit les nouvelles connexions entre eux selon leur qualité et bascule sur les autres si l’un tombe ; un lien cellulaire/USB reste en secours sauf si vous cochez **Utiliser le lien limité à pleine charge**. Le découpage d’un flux unique et l’agrégation transparente de tout le système nécessitent MPTCP ou une passerelle auto-hébergée (Piste 3, non livrée). En ligne de commande : `CampusLink --uplinks`.
+
 ### Mémoire par réseau (0.5)
 
 CAMPUSLINK retient **localement** ce qui a fonctionné sur chaque réseau : le point d’accès qui a réussi, si une identification a été demandée, les délais typiques. Au retour sur un réseau connu, le point d’accès de départ **Recommandé** est celui qui marchait, et le badge **Réseau connu** apparaît. Rien ne quitte votre ordinateur. **Oublier ce qui a été appris** efface la mémoire d’un réseau. Sur un réseau public encombré, cochez **Essayer tous les points d’accès de ce réseau** pour que l’assistance les parcoure tous (nombre borné) au lieu de quelques-uns.

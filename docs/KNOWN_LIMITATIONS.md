@@ -29,6 +29,12 @@
 - Profile creation, the Internet check and automatic reconnection are unit-tested on mocks. On the reference PC only the Internet check has been run on a live link (`--internet-check`, 2026-12-04: verdict internet, 4/4 handshakes); profile creation and reconnection on real networks are `NOT_TESTED_ON_HARDWARE`.
 - One radio: the strategists rank access points; they do not associate, add throughput or obtain additional addresses. Higher throughput than the best single access point requires a second real path (ADR 0004, Track 2, deferred).
 
+## Multi-path (0.7, ADR 0004 Track 2)
+
+- An uplink is counted only when it is a distinct physical adapter that is up with a usable IPv4 address and gateway; adapters reporting the same gateway are collapsed to one. Classification (Wi-Fi / Ethernet / cellular-tether) uses the adapter type and description and can mislabel an unusual device; it never affects correctness, only the label and the metered default.
+- `distribute_connections` is a pure, unit-tested planner. The local proxy that actually binds each outbound connection to the chosen interface is not yet shipped, so aggregation is not yet carried on live traffic in this build; uplink detection, measurement and the plan are. Enumeration/measurement were exercised on the reference PC (`--uplinks`, one Wi-Fi uplink, internet verified); the two-uplink path is `NOT_TESTED_ON_HARDWARE`.
+- One radio is one path: several IP addresses obtained on a single network (by any means) share the same airtime and add no throughput. CAMPUSLINK never spoofs addresses; real added throughput requires a genuinely separate uplink. Single-stream splitting and transparent whole-system aggregation need MPTCP or a self-hosted gateway (Track 3), not built.
+
 ## Research lab
 
 - Physical CLP1 trials are IPv4-only and manually authorized per exact BSSID/profile; up to four candidates can be queued; shared devices are serialized. CLP1 rate includes protocol RTT; no wide-area or long-duration stability claim.

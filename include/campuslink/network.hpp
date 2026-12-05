@@ -320,6 +320,40 @@ inline constexpr unsigned keep_internet_misses = 3;
 Clock::duration keep_backoff(unsigned failures);
 KeepAction keep_decide(const KeepTarget&, KeepState&, const Interface* adapter, std::optional<InternetVerdict> latest, Clock::time_point now);
 void keep_record(KeepState&, bool success, Clock::time_point now);
+
+// ---- Multi-path (ADR 0004 Track 2) ------------------------------------------------------------
+// Aggregation combines SEVERAL REAL, INDEPENDENT uplinks. It never multiplies one radio: a single
+// Wi-Fi card is one path. Real throughput above the best single path needs a genuine second uplink
+// (phone USB tether, a second Wi-Fi/USB adapter, Ethernet). Every uplink here is a distinct physical
+// adapter with its own usable IPv4 address and gateway; nothing is spoofed and no extra address is
+// claimed on a network. This is the application-level, no-privilege mode: connections are spread
+// across uplinks (and failed over). Byte-level splitting of one stream and whole-system transparent
+// aggregation need MPTCP or a self-hosted gateway and stay Track 3.
+enum class UplinkKind { wifi, ethernet, cellular, other };
+struct Uplink {
+    std::string interface_id, name, address, gateway;
+    unsigned index{};
+    UplinkKind kind{UplinkKind::other};
+    bool metered{};                       // cellular/tether: data may be capped; used as overflow unless allowed
+    std::optional<InternetVerdict> verdict; // filled by a measurement pass, if any
+    std::optional<double> rtt_ms, loss_percent;
+    bool measured{};
+    bool reaches_internet() const { return verdict == InternetVerdict::internet; }
+};
+UplinkKind classify_uplink(const Interface&);
+// Every distinct physical adapter that is up with a usable IPv4 address and gateway. Two adapters
+// that report the same gateway (e.g. the same uplink seen twice) are collapsed to one.
+std::vector<Uplink> enumerate_uplinks(const Snapshot&);
+// Aggregation is only meaningful with at least two independent uplinks (distinct gateways).
+inline bool aggregation_possible(const std::vector<Uplink>& u) { return u.size() >= 2; }
+// How the next connections should be spread across usable uplinks. Weight favours low RTT and low
+// loss; a metered uplink gets a small share (overflow/backup) unless allow_metered. Weights sum to
+// 1. An unmeasured uplink is treated as healthy until a measurement says otherwise. With one usable
+// uplink the result is that single path at weight 1; with none it is empty.
+struct UplinkShare { std::string interface_id; double weight{}; UplinkKind kind{}; };
+std::vector<UplinkShare> distribute_connections(const std::vector<Uplink>&, bool allow_metered);
+// Pick one uplink for the next single connection from a cumulative-weight draw in [0,1).
+const UplinkShare* pick_uplink(const std::vector<UplinkShare>&, double unit_random);
 // Propose (never perform) moving the current association to a clearly stronger access point of the
 // same saved network. Returns a suggestion only when the active link is at or below weak_floor_dbm
 // AND an eligible access point improves RSSI by at least min_gain_db (hysteresis). The caller proposes.
